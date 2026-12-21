@@ -109,7 +109,7 @@ make dev-stop / dev-clean
 | `docs/adr/` | 详细设计与决策：知识搜索与更新（0001）、文本检索（0002）、Vault 同步（0003） |
 
 - **改接口或数据模型前**先读 `docs/PRD.md` + `docs/TECH.md`，实现后同步更新 `docs/API.md`、`docs/TECH.md`、`docs/FLOW.md` 与相关 ADR。
-- GitHub Issues 是唯一进度来源。开工前检查验收条件与依赖，在关联 Issue 和 Draft PR 中记录命令、结果、跳过项与差距。本地验收与真实部署分开记录，测量数据写入 `docs/CAPACITY.md`。
+- GitHub Issues 是唯一进度来源。开工前检查验收条件与依赖，在关联 Issue 和 PR 中记录命令、结果、跳过项与差距。本地验收与真实部署分开记录，测量数据写入 `docs/CAPACITY.md`。
 - **文档纯净**：正文只写当前事实，不写 "v2 新增 / 已观测 / 保留" 等版本日期残留；图与注释必须携带信息；无死链接、死字段；正文中文、标识符保持原样。
 - `reference/` 为 git-ignored 本地过程材料，不入库。
 
@@ -118,6 +118,20 @@ make dev-stop / dev-clean
 - 先看文档再改代码；需求不清或存在多解时先问，不猜。
 - 结论有证据：引用文件、命令或测试输出，区分已验证与未验证。
 - 最小改动，跟随现有约定；抽象必须值得复杂度；清理自己产生的残留。
-- 按 [贡献指南](CONTRIBUTING.zh-CN.md) 使用 `<type>/<issue>-<slug>` 分支。仅在明确授权范围内提交、推送任务分支和创建 Draft PR。禁止直接推送 main 或强推，最终审查与合并由维护者完成。
+- 按 [贡献指南](CONTRIBUTING.zh-CN.md) 使用 `<type>/<issue>-<slug>` 分支。仅在明确授权范围内提交、推送任务分支和创建正式 PR（Ready for review）。禁止直接推送 main、强推或启用自动合并。维护者负责最终审查、合并、删除分支和清理工作树。
 - 不创建未授权的文档或产物；用户说 "可以 / 都行" 不算明确同意。
 - 沟通与正式文档使用中文。
+
+## 7. 多客户端协作
+
+Codex、Claude Code 和 Antigravity 共用本文件。领取任务前核对 Issue、关联 PR 与本地工作树，避免重复开发。接手已有任务先确认来源分支与最新提交，保留其他人的改动。下表中的 Matt Skills 按需使用，未安装时直接执行同行步骤。
+
+| 任务 | 可选技能 | 完成条件 |
+| --- | --- | --- |
+| 澄清需求 | `grilling` | 先查源码与 Issue，只追问尚未明确且会改变验收结果的取舍 |
+| 建模 | `domain-modeling` | 对照 [领域术语](docs/GLOSSARY.md) 明确数据归属、调用边界、失败与恢复方式 |
+| 改变行为 | `tdd` | 沿公开入口复现失败，最小实现后复跑并记录结果。按第 3 节使用真实依赖，缺少服务时标记未验证 |
+| 评审 | `code-review` | 对比 main 的共同祖先，逐项核对 Issue 验收条件、项目规范、权限和回退风险 |
+| 提交与交接 | `pr` | 按 [PR 模板](.github/pull_request_template.md) 填写证据，核对目标 main、`isDraft=false`、提交与检查结果，未运行或等待中的检查单列 |
+
+示例：接手 [#19](https://github.com/int2t05/Cognik/issues/19) 时，先核对前置任务和 `test/19-regression` 分支。在独立 PostgreSQL + pgvector 库复现来源查询与草稿审核失败，验证修复后跨库仍被拒绝。提交正式 PR，用 `Closes #19` 关联任务。交接时附 PR 链接、提交号、验证命令和剩余风险，等待维护者合并。
