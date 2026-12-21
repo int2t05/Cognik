@@ -11,29 +11,17 @@ import (
 	"time"
 
 	"cognik/internal/domain/system/message"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/shared/model"
+	"cognik/test/shared/dbutil"
 
 	"gorm.io/gorm"
 )
 
 var msgSvcDB *gorm.DB
 
-func init() {
-	cfg := config.DatabaseConfig{
-		Host: "localhost", Port: 5432, User: "cognik", Password: "cognik_dev",
-		DBName: "cognik_test", SSLMode: "disable",
-	}
-	db, err := database.Init(cfg)
-	if err != nil {
-		panic(err)
-	}
-	msgSvcDB = db
-}
-
 func setupMessageService(t *testing.T) *message.MessageService {
 	t.Helper()
+	msgSvcDB = dbutil.Open(t)
 
 	msgSvcDB.Exec(`CREATE TABLE IF NOT EXISTS messages (
 		id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, title VARCHAR(255) NOT NULL,
@@ -56,7 +44,7 @@ func setupMessageService(t *testing.T) *message.MessageService {
 func TestMessageService_NotifySupplement(t *testing.T) {
 	svc := setupMessageService(t)
 
-	err := svc.NotifySupplement(bgCtx, 100, 42, "测试申告标题")
+	err := svc.NotifyTicket(bgCtx, msgSvcDB, model.MessageTypeTicketSupplement, 100, 42, "测试申告标题")
 	if err != nil {
 		t.Fatalf("期望无错误, got %v", err)
 	}
@@ -66,8 +54,8 @@ func TestMessageService_NotifySupplement(t *testing.T) {
 	if err := msgSvcDB.Where("user_id = ? AND type = ?", 42, "ticket_supplement").First(&msg).Error; err != nil {
 		t.Fatalf("消息应已创建: %v", err)
 	}
-	if msg.Title != "申告需补充信息" {
-		t.Errorf("期望 title='申告需补充信息', got '%s'", msg.Title)
+	if msg.Title != "工单需补充信息" {
+		t.Errorf("期望 title='工单需补充信息', got '%s'", msg.Title)
 	}
 	if msg.RelatedType != "ticket" {
 		t.Errorf("期望 related_type='ticket', got '%s'", msg.RelatedType)
@@ -117,10 +105,10 @@ func TestMessageService_CountUnread_Zero(t *testing.T) {
 	}
 }
 
-func TestMessageService_CountUnreadCacheInvalidatesOnMarkAsRead(t *testing.T) {
+func TestMessageService_CountUnreadReflectsOtherInstance(t *testing.T) {
 	setupMessageService(t)
 	repo := message.NewMessageRepo(msgSvcDB)
-	svc := message.NewMessageServiceWithCacheTTL(repo, time.Minute)
+	svc := message.NewMessageService(repo)
 
 	now := time.Now()
 	first := &model.Message{UserID: 1, Title: "A", Content: "a", Type: "test", IsRead: false, CreatedAt: now}
@@ -137,15 +125,15 @@ func TestMessageService_CountUnreadCacheInvalidatesOnMarkAsRead(t *testing.T) {
 	second := &model.Message{UserID: 1, Title: "B", Content: "b", Type: "test", IsRead: false, CreatedAt: now}
 	msgSvcDB.Create(second)
 
-	cached, err := svc.CountUnread(bgCtx, 1)
+	afterInsert, err := svc.CountUnread(bgCtx, 1)
 	if err != nil {
-		t.Fatalf("cached CountUnread failed: %v", err)
+		t.Fatalf("CountUnread after insert failed: %v", err)
 	}
-	if cached != 1 {
-		t.Fatalf("cached CountUnread = %d, want stale cached value 1", cached)
+	if afterInsert != 2 {
+		t.Fatalf("CountUnread after insert = %d, want 2", afterInsert)
 	}
 
-	if err := svc.MarkAsRead(bgCtx, first.ID, 1); err != nil {
+	if err := message.NewMessageService(repo).MarkAsRead(bgCtx, first.ID, 1); err != nil {
 		t.Fatalf("MarkAsRead failed: %v", err)
 	}
 
@@ -158,10 +146,10 @@ func TestMessageService_CountUnreadCacheInvalidatesOnMarkAsRead(t *testing.T) {
 	}
 }
 
-func TestMessageService_CountUnreadCacheInvalidatesOnNotifySupplement(t *testing.T) {
+func TestMessageService_CountUnreadReflectsNewNotice(t *testing.T) {
 	setupMessageService(t)
 	repo := message.NewMessageRepo(msgSvcDB)
-	svc := message.NewMessageServiceWithCacheTTL(repo, time.Minute)
+	svc := message.NewMessageService(repo)
 
 	count, err := svc.CountUnread(bgCtx, 42)
 	if err != nil {
@@ -171,7 +159,7 @@ func TestMessageService_CountUnreadCacheInvalidatesOnNotifySupplement(t *testing
 		t.Fatalf("initial CountUnread = %d, want 0", count)
 	}
 
-	if err := svc.NotifySupplement(bgCtx, 100, 42, "ticket title"); err != nil {
+	if err := svc.NotifyTicket(bgCtx, msgSvcDB, model.MessageTypeTicketSupplement, 100, 42, "ticket title"); err != nil {
 		t.Fatalf("NotifySupplement failed: %v", err)
 	}
 

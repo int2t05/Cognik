@@ -8,11 +8,11 @@
 //  1. 读全部字节到内存（LimitReader 200MB）
 //  2. POST /file-urls/batch（Bearer token）→ 获取 batch_id + 预签名 upload_url
 //  3. PUT 上传文件到 OSS → 自动触发解析
-//  4. GET 轮询 /extract-results/batch/{batch_id}（每 3s，最长 timeout）
+//  4. GET 轮询 /extract-results/batch/{batch_id}（每 3s）
 //  5. 下载 full_zip_url → 解压 ZIP → 提取 *.md + images/*
 //  6. 返回 ParseResult{Markdown, Images}
 //
-// 失败 / 超时 / 无 key 由 parser 包统一降级到本地解析。
+// 云端阶段共用截止时间。失败由 parser 包降级到本地解析。
 package mineru
 
 import (
@@ -68,7 +68,7 @@ func NewEngine(cfg config.MinerUConfig) *Engine {
 		endpoint: endpoint,
 		timeout:  timeout,
 		httpClient: &http.Client{
-			Timeout: 60 * time.Second, // 单次 HTTP 请求超时（轮询总超时由 timeout 控制）
+			Timeout: 60 * time.Second, // 单次 HTTP 请求另有上限
 		},
 	}
 }
@@ -77,6 +77,13 @@ func NewEngine(cfg config.MinerUConfig) *Engine {
 //
 // fileName 需含扩展名（如 report.pdf），MinerU 据此路由解析器。
 func (e *Engine) Parse(reader io.Reader, fileName string) (*local.ParseResult, error) {
+	return e.ParseContext(context.Background(), reader, fileName)
+}
+
+// ParseContext 贯穿调用方取消信号和云端解析总时限。
+func (e *Engine) ParseContext(ctx context.Context, reader io.Reader, fileName string) (*local.ParseResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, e.timeout)
+	defer cancel()
 	// 1. 读全部字节到内存（LimitReader 防止 OOM）
 	data, err := io.ReadAll(io.LimitReader(reader, fileSizeLimit))
 	if err != nil {
@@ -90,28 +97,28 @@ func (e *Engine) Parse(reader io.Reader, fileName string) (*local.ParseResult, e
 	}
 
 	// 2. 获取预签名上传 URL
-	batchID, uploadURL, err := e.getUploadURL(fileName)
+	batchID, uploadURL, err := e.getUploadURL(ctx, fileName)
 	if err != nil {
 		return nil, err
 	}
 
 	// 3. PUT 上传到 OSS（触发自动解析）
-	if err := e.uploadFile(data, uploadURL); err != nil {
+	if err := e.uploadFile(ctx, data, uploadURL); err != nil {
 		return nil, err
 	}
 
 	// 4. 轮询解析结果
-	zipURL, err := e.pollBatch(batchID)
+	zipURL, err := e.pollBatch(ctx, batchID)
 	if err != nil {
 		return nil, err
 	}
 
 	// 5. 下载 ZIP 并提取 Markdown + 图片
-	return e.downloadAndExtract(zipURL)
+	return e.downloadAndExtract(ctx, zipURL)
 }
 
 // getUploadURL POST /file-urls/batch 获取预签名上传 URL + batch_id。
-func (e *Engine) getUploadURL(fileName string) (batchID, uploadURL string, err error) {
+func (e *Engine) getUploadURL(ctx context.Context, fileName string) (batchID, uploadURL string, err error) {
 	body := map[string]any{
 		"files":          []map[string]string{{"name": fileName}},
 		"model_version":  "vlm",
@@ -121,7 +128,7 @@ func (e *Engine) getUploadURL(fileName string) (batchID, uploadURL string, err e
 	}
 	payload, _ := json.Marshal(body)
 
-	req, err := http.NewRequest(http.MethodPost, e.endpoint+"/file-urls/batch", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.endpoint+"/file-urls/batch", bytes.NewReader(payload))
 	if err != nil {
 		return "", "", fmt.Errorf("MinerU 创建上传请求失败: %w", err)
 	}
@@ -134,12 +141,15 @@ func (e *Engine) getUploadURL(fileName string) (batchID, uploadURL string, err e
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode == http.StatusUnauthorized {
 		return "", "", fmt.Errorf("MinerU 认证失败(401): API key 无效")
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return "", "", fmt.Errorf("MinerU 限频(429): 请求过多")
+	}
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", "", fmt.Errorf("MinerU 读取上传地址响应失败: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return "", "", fmt.Errorf("MinerU 获取上传 URL 失败: HTTP %d — %s", resp.StatusCode, truncate(string(respBody), 300))
@@ -166,8 +176,8 @@ func (e *Engine) getUploadURL(fileName string) (batchID, uploadURL string, err e
 }
 
 // uploadFile PUT 上传文件字节到 OSS 预签名 URL。
-func (e *Engine) uploadFile(data []byte, uploadURL string) error {
-	req, err := http.NewRequest(http.MethodPut, uploadURL, bytes.NewReader(data))
+func (e *Engine) uploadFile(ctx context.Context, data []byte, uploadURL string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("MinerU 创建上传 OSS 请求失败: %w", err)
 	}
@@ -186,17 +196,14 @@ func (e *Engine) uploadFile(data []byte, uploadURL string) error {
 
 // pollBatch GET 轮询 /extract-results/batch/{batch_id}，返回 full_zip_url。
 //
-// 每隔 pollInterval 轮询一次，总等待不超过 e.timeout。
-func (e *Engine) pollBatch(batchID string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), e.timeout)
-	defer cancel()
-
+// 每隔 pollInterval 轮询一次，沿用解析任务的剩余时间。
+func (e *Engine) pollBatch(ctx context.Context, batchID string) (string, error) {
 	url := fmt.Sprintf("%s/extract-results/batch/%s", e.endpoint, batchID)
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
 	for {
-		zipURL, err := e.checkBatch(url)
+		zipURL, err := e.checkBatch(ctx, url)
 		if err != nil {
 			return "", err
 		}
@@ -206,15 +213,15 @@ func (e *Engine) pollBatch(batchID string) (string, error) {
 
 		select {
 		case <-ctx.Done():
-			return "", fmt.Errorf("MinerU 轮询超时(%s, batch_id=%s)", e.timeout, batchID)
+			return "", fmt.Errorf("MinerU 等待解析结果失败: %w", ctx.Err())
 		case <-ticker.C:
 		}
 	}
 }
 
 // checkBatch 单次查询 batch 状态，返回 full_zip_url（未完成时为空）。
-func (e *Engine) checkBatch(url string) (string, error) {
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+func (e *Engine) checkBatch(ctx context.Context, url string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", fmt.Errorf("MinerU 创建轮询请求失败: %w", err)
 	}
@@ -226,9 +233,12 @@ func (e *Engine) checkBatch(url string) (string, error) {
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("MinerU 轮询失败: HTTP %d", resp.StatusCode)
+	}
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("MinerU 读取轮询响应失败: %w", err)
 	}
 
 	var result struct {
@@ -270,8 +280,12 @@ func (e *Engine) checkBatch(url string) (string, error) {
 }
 
 // downloadAndExtract 下载结果 ZIP 并提取 Markdown + 图片。
-func (e *Engine) downloadAndExtract(zipURL string) (*local.ParseResult, error) {
-	resp, err := e.httpClient.Get(zipURL)
+func (e *Engine) downloadAndExtract(ctx context.Context, zipURL string) (*local.ParseResult, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, zipURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("MinerU 创建下载请求失败: %w", err)
+	}
+	resp, err := e.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("MinerU 下载结果 ZIP 失败: %w", err)
 	}
@@ -280,9 +294,12 @@ func (e *Engine) downloadAndExtract(zipURL string) (*local.ParseResult, error) {
 		return nil, fmt.Errorf("MinerU 下载结果 ZIP 失败: HTTP %d", resp.StatusCode)
 	}
 
-	zipData, err := io.ReadAll(io.LimitReader(resp.Body, fileSizeLimit))
+	zipData, err := io.ReadAll(io.LimitReader(resp.Body, fileSizeLimit+1))
 	if err != nil {
 		return nil, fmt.Errorf("MinerU 读取结果 ZIP 失败: %w", err)
+	}
+	if len(zipData) > fileSizeLimit {
+		return nil, fmt.Errorf("MinerU 结果 ZIP 超过大小上限")
 	}
 
 	zipReader, err := zip.NewReader(bytes.NewReader(zipData), int64(len(zipData)))
@@ -292,8 +309,12 @@ func (e *Engine) downloadAndExtract(zipURL string) (*local.ParseResult, error) {
 
 	var markdown string
 	images := make(map[string][]byte)
+	remaining := int64(fileSizeLimit)
 
 	for _, f := range zipReader.File {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if f.FileInfo().IsDir() {
 			continue
 		}
@@ -301,32 +322,32 @@ func (e *Engine) downloadAndExtract(zipURL string) (*local.ParseResult, error) {
 		switch ext {
 		case ".md":
 			if markdown != "" {
-				continue // 取第一个 .md 文件
-			}
-			rc, err := f.Open()
-			if err != nil {
 				continue
 			}
-			data, err := io.ReadAll(rc)
-			rc.Close()
-			if err != nil {
-				continue
-			}
-			markdown = string(data)
-
 		case ".png", ".jpg", ".jpeg", ".svg", ".bmp", ".gif", ".webp":
-			rc, err := f.Open()
-			if err != nil {
-				continue
-			}
-			data, err := io.ReadAll(rc)
-			rc.Close()
-			if err != nil || len(data) == 0 {
-				continue
-			}
-			// 保持原始文件名，不重命名（markdown 引用已是正确的原始路径）
-			name := filepath.Base(f.Name)
-			images[name] = data
+		default:
+			continue
+		}
+		if f.UncompressedSize64 > uint64(remaining) {
+			return nil, fmt.Errorf("MinerU 结果解压总量超过上限")
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return nil, fmt.Errorf("MinerU 打开结果文件失败: %w", err)
+		}
+		data, err := io.ReadAll(io.LimitReader(rc, remaining+1))
+		rc.Close()
+		if err != nil {
+			return nil, fmt.Errorf("MinerU 读取结果文件失败: %w", err)
+		}
+		if int64(len(data)) > remaining {
+			return nil, fmt.Errorf("MinerU 结果解压总量超过上限")
+		}
+		remaining -= int64(len(data))
+		if ext == ".md" {
+			markdown = string(data)
+		} else if len(data) > 0 {
+			images[filepath.Base(f.Name)] = data
 		}
 	}
 

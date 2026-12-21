@@ -10,13 +10,14 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"cognik/internal/domain/system/audit"
 	"cognik/internal/infra/adapter"
-	"cognik/internal/infra/runtime"
+	"cognik/internal/infra/metrics"
 	"cognik/internal/infra/storage"
 	"cognik/internal/parser"
 	"cognik/internal/rag"
@@ -39,15 +40,17 @@ var allowedDocumentTypes = map[string]bool{
 
 // 存储布局（单桶，扁平 md 文件 + 统一图片目录）：
 //
-//	cognik-documents/kb-{kbID}/{draft|published}/{slug}.md   正文（扁平文件，非目录）
+//	cognik-documents/kb-{kbID}/{draft|published}/article-{id}.md   正文
 //	cognik-documents/image/{hash}.{ext}                      图片（全局统一目录，内容寻址去重）
 //
-// 草稿与已发布由目录区分；文件名用 slug（kebab-case 标题），articleID 移入 frontmatter。
+// 文件名使用文章 ID，避免标题清洗碰撞和改名后路径变化。
 // 图片与文章解耦：任何文章/上下文都可通过 /api/v1/public/images/{name} 解析，无需 articleId。
 const (
 	minioBucket = "cognik-documents"
 	// imageDir 图片全局统一目录名（桶下）。
 	imageDir = "image"
+	// articleAssetsDir 存放文章编辑器上传的附件。
+	articleAssetsDir = "article-assets"
 	// maxUploadFileCount 单次上传文件数上限，handler 校验与 GetUploadConfig 返回共用。
 	maxUploadFileCount = 10
 	// stuckProcessingThreshold 处理中文章停滞恢复阈值。defaultTaskTimeout=5min，2x 余量。
@@ -55,14 +58,9 @@ const (
 	stuckProcessingThreshold = 10 * time.Minute
 )
 
-// articleFile 返回文章 markdown 在存储中的相对路径（kb-{kbID}/{draft|published}/{slug}.md）。
-// slug 从标题派生（kebab-case），articleID 移入 frontmatter 保留 DB 关联。
-func articleFile(kbID int64, slug string, published bool) string {
-	status := "draft"
-	if published {
-		status = "published"
-	}
-	return fmt.Sprintf("kb-%d/%s/%s.md", kbID, status, slug)
+// articleFile 返回文章正文在存储中的相对路径。
+func articleFile(kbID, articleID int64, published bool) string {
+	return fmt.Sprintf("%s/article-%d.md", articleFileDir(kbID, published), articleID)
 }
 
 // articleFileDir 返回文章 markdown 所在目录（kb-{kbID}/{draft|published}），用于 UploadFile 的 dir 参数。
@@ -73,11 +71,6 @@ func articleFileDir(kbID int64, published bool) string {
 	return fmt.Sprintf("kb-%d/draft", kbID)
 }
 
-// articleFileName 返回文章 markdown 文件名（{slug}.md）。
-func articleFileName(slug string) string {
-	return fmt.Sprintf("%s.md", slug)
-}
-
 // formatArticleText 正文前附 markdown 一级标题，写入存储和 embedding 时统一使用。
 func formatArticleText(title, content string) string {
 	return "# " + title + "\n\n" + content
@@ -85,21 +78,24 @@ func formatArticleText(title, content string) string {
 
 // knowledgeRepo KnowledgeService 使用的仓库方法子集。
 type knowledgeRepo interface {
+	RevisionTransaction(ctx context.Context, run func(*gorm.DB) error) error
 	FindKBByID(ctx context.Context, id int64) (*model.KnowledgeBase, error)
 	FindArticleByID(ctx context.Context, id int64) (*model.KnowledgeArticle, error)
 	CreateArticle(ctx context.Context, article *model.KnowledgeArticle) error
-	UpdateArticle(ctx context.Context, article *model.KnowledgeArticle) error
-	UpdateArticleStatus(ctx context.Context, id int64, status int) error
-	UpdateArticleReview(ctx context.Context, id int64, status int, reviewerID int64, reviewComment string) error
-	UpdateArticleDisable(ctx context.Context, id int64) error
+	CreateAgentDraft(ctx context.Context, article *model.KnowledgeArticle, receipt model.AgentDraftReceipt) (bool, error)
+	FindAgentDraftReceipt(ctx context.Context, claim model.AgentDraftReceipt) (model.AgentDraftReceipt, error)
+	UpdateArticle(ctx context.Context, article *model.KnowledgeArticle, expectedStatus int16, storeDraft func(*gorm.DB) error) error
+	SubmitArticleReview(ctx context.Context, article *model.KnowledgeArticle) error
+	UpdateArticleReview(ctx context.Context, article *model.KnowledgeArticle, newStatus int16, reviewerID int64, comment string, afterReview func(*gorm.DB) error) error
+	UpdateArticleDisable(ctx context.Context, article *model.KnowledgeArticle, afterDisable func(*gorm.DB) error) error
 	UpdateArticleMinioPath(ctx context.Context, id int64, path string) error
-	UpdateArticleStatusCAS(ctx context.Context, id int64, expectedOld, newStatus int) (int64, error)
-	UpdateArticleProcessStatus(ctx context.Context, id int64, processStatus, processError string) error
-	UpdateArticleProcessStatusCAS(ctx context.Context, id int64, fromStatus, toStatus, processError string) (int64, error)
-	ScheduleArticleRetry(ctx context.Context, id int64, errMsg string, nextRetryAt time.Time) error
-	MarkArticleFailedTerminal(ctx context.Context, id int64, errMsg string) error
+	WithArticleFilePath(ctx context.Context, id int64, filePath string, run func() error) error
+	BeginArticlePublish(ctx context.Context, article *model.KnowledgeArticle, publisherID int64, draftPath string, prepareFile func(*gorm.DB) error, guard func(*gorm.DB) error) (int64, error)
+	UpdateProcessing(ctx context.Context, article *model.KnowledgeArticle, fields map[string]any) (bool, error)
+	WithIndexJob(ctx context.Context, article *model.KnowledgeArticle, states []string, run func(*gorm.DB, *model.KnowledgeArticle) error) (bool, error)
+	ClaimArticleProcessing(ctx context.Context, article *model.KnowledgeArticle) (int64, error)
+	BeginOnlineReindex(ctx context.Context, article *model.KnowledgeArticle, afterClaim func(*gorm.DB) error) (bool, error)
 	ListArticlesForRetry(ctx context.Context, limit int, stuckBefore time.Time) ([]model.KnowledgeArticle, error)
-	UpdateArticleMetrics(ctx context.Context, id int64, wordCount, chunkCount int) error
 	CreateKB(ctx context.Context, kb *model.KnowledgeBase) error
 	UpdateKB(ctx context.Context, kb *model.KnowledgeBase) error
 	DeleteKB(ctx context.Context, id int64) error
@@ -108,6 +104,9 @@ type knowledgeRepo interface {
 	ListKBs(ctx context.Context, keyword string) ([]model.KnowledgeBase, error)
 	CountArticlesByKB(ctx context.Context) (map[int64]int, error)
 	ListArticles(ctx context.Context, kbID int64, status int, sourceType int, processStatus string, keyword string, page, pageSize int) ([]model.KnowledgeArticle, int64, error)
+	ListPublishedCatalog(ctx context.Context, kbID int64, filter rag.MetaFilter, limit, offset int) ([]model.KnowledgeArticle, int64, error)
+	ReadPublishedBodies(ctx context.Context, kbID int64, ids []int64, maxChars int) ([]model.KnowledgeArticle, error)
+	PublishedByTitle(ctx context.Context, kbID int64, title string) ([]model.KnowledgeArticle, error)
 	FindChunksByArticleID(ctx context.Context, articleID int64) ([]model.KnowledgeChunk, error)
 }
 
@@ -118,7 +117,7 @@ type userNameResolver interface {
 
 // knowledgeMsgNotifier 知识库消息通知接口（MessageService 的子集）。
 type knowledgeMsgNotifier interface {
-	NotifyKnowledgeReviewed(ctx context.Context, articleID int64, articleTitle string, userID int64, approved bool, comment string) error
+	NotifyKnowledgeReviewed(ctx context.Context, tx *gorm.DB, articleID int64, articleTitle string, userID int64, approved bool, comment string) error
 }
 
 // ticketCreator 工单创建接口（TicketService 的子集）。
@@ -140,16 +139,15 @@ type KnowledgeService struct {
 	processor             *rag.Processor
 	storage               storage.StorageClient
 	auditWriter           audit.AuditWriter
-	onKBChanged           func(kbID int64) // publish/disable 后触发 BM25 重建等
+	onKBChanged           func(kbID int64) // 已提交的变更，触发发布目录重建
 	defaultEmbeddingModel string           // 当前默认嵌入模型名
 	msgSvc                knowledgeMsgNotifier
-	maxUploadSize         int64            // 上传大小上限(字节)，由 config 注入
+	maxUploadSize         int64             // 上传大小上限(字节)，由 config 注入
 	metaCompleter         MetadataCompleter // 发布时 LLM 补全 type/tags（nil 时降级 guide）
-	embeddingDimension    int              // 向量维度，创建 KB 时写入（由 config 注入）
-	ticketCreator         ticketCreator    // 上传/补全时提工单（nil-safe，setter 注入）
-	maxRetries           int              // 文档处理最大重试次数（默认 3）
-	retryBaseDelay       time.Duration   // 重试退避基数（默认 30s，实际 30s * 2^count）
-	txManager            runtime.TxManager // 发布终态原子提交（向量+process_status 同一事务）
+	embeddingDimension    int               // 向量维度，创建 KB 时写入（由 config 注入）
+	ticketCreator         ticketCreator     // 上传/补全时提工单（nil-safe，setter 注入）
+	maxRetries            int               // 文档处理最大重试次数（默认 3）
+	retryBaseDelay        time.Duration     // 重试退避基数（默认 30s，实际 30s * 2^count）
 }
 
 // KnowledgeServiceOption 函数选项模式——仅设置非零值，其余保持 nil。
@@ -195,7 +193,7 @@ func WithAuditWriter(aw audit.AuditWriter) KnowledgeServiceOption {
 	return func(s *KnowledgeService) { s.auditWriter = aw }
 }
 
-// WithOnKBChanged 设置知识库变更回调（publish/disable 后触发，用于 BM25 索引重建等）。
+// WithOnKBChanged 设置发布目录刷新回调。
 func WithOnKBChanged(fn func(kbID int64)) KnowledgeServiceOption {
 	return func(s *KnowledgeService) { s.onKBChanged = fn }
 }
@@ -235,14 +233,18 @@ func WithRetryBaseDelay(d time.Duration) KnowledgeServiceOption {
 	return func(s *KnowledgeService) { s.retryBaseDelay = d }
 }
 
-// WithTxManager 注入事务管理器（发布终态原子提交：向量写入与 process_status 同一事务）。
-func WithTxManager(tm runtime.TxManager) KnowledgeServiceOption {
-	return func(s *KnowledgeService) { s.txManager = tm }
-}
-
 // SetTicketCreator 注入工单创建器（setter 注入，解决初始化顺序：ticketService 晚于 knowledgeService 创建）。
 func (s *KnowledgeService) SetTicketCreator(tc ticketCreator) {
 	s.ticketCreator = tc
+}
+
+// AllowsEmbedding 在查询及排队任务执行前重新读取库设置，读取失败时禁止外发。
+func (s *KnowledgeService) AllowsEmbedding(ctx context.Context, kbID int64) (bool, error) {
+	kb, err := s.repo.FindKBByID(ctx, kbID)
+	if err != nil {
+		return false, err
+	}
+	return kb.OwnerID == nil && kb.OrganizationID == nil && !kb.TextOnly, nil
 }
 
 // validateKBEmbeddingConfig 校验当前默认嵌入模型与 KB 绑定的模型是否一致。
@@ -250,20 +252,30 @@ func (s *KnowledgeService) SetTicketCreator(tc ticketCreator) {
 // 维度由 embeddingDimension 决定——所有 embedding 模型必须输出同维度向量。
 // 不一致则拒绝操作，提示用户切换回原模型或更新 KB 配置。
 func (s *KnowledgeService) validateKBEmbeddingConfig(kb *model.KnowledgeBase) error {
-	if kb.EmbeddingModel != "" && kb.EmbeddingModel != s.defaultEmbeddingModel {
+	defaultModel := s.activeEmbeddingModel()
+	if kb.OwnerID == nil && kb.OrganizationID == nil && !kb.TextOnly && defaultModel != "" && kb.EmbeddingModel != "" && kb.EmbeddingModel != defaultModel {
 		return errcode.AppError{Code: errcode.ErrParam, Message: fmt.Sprintf(
 			"当前默认嵌入模型（%s）与知识库绑定的模型（%s）不一致，请切换回 %s 或更新知识库配置",
-			s.defaultEmbeddingModel, kb.EmbeddingModel, kb.EmbeddingModel)}
+			defaultModel, kb.EmbeddingModel, kb.EmbeddingModel)}
 	}
 	return nil
 }
 
-// effectiveEmbeddingModel 返回 KB 配置的模型，空则回退到全局默认。
-func (s *KnowledgeService) effectiveEmbeddingModel(kbModel string) string {
-	if kbModel != "" {
-		return kbModel
+// activeEmbeddingModel 读取索引客户端的现行配置，避免在线切换后继续绑定启动时的模型。
+func (s *KnowledgeService) activeEmbeddingModel() string {
+	if embedder, ok := s.embedder.(interface{ DefaultModel() string }); ok {
+		return embedder.DefaultModel()
 	}
 	return s.defaultEmbeddingModel
+}
+
+// effectiveEmbeddingModel 返回 KB 配置的模型，空则回退到全局默认。
+func (s *KnowledgeService) effectiveEmbeddingModel(kbModel string) string {
+	active := s.activeEmbeddingModel()
+	if active != "" && kbModel != "" {
+		return kbModel
+	}
+	return active
 }
 
 // NewKnowledgeService 创建 KnowledgeService 实例（repo 必需，其余通过选项注入）。
@@ -287,19 +299,31 @@ func isPgUniqueViolation(err error) bool {
 
 // CreateKB 创建知识库（仅写 PostgreSQL）。
 func (s *KnowledgeService) CreateKB(ctx context.Context, req request.CreateKBRequest, userID int64) error {
+	if req.OrganizationID != nil {
+		if err := s.repo.RevisionTransaction(ctx, func(tx *gorm.DB) error {
+			return tx.Table("user_roles").Joins("JOIN roles ON roles.id=user_roles.role_id").Where("user_id=? AND role_id=? AND roles.is_system=false", userID, *req.OrganizationID).Take(&model.UserRole{}).Error
+		}); err != nil {
+			return errcode.AppError{Code: errcode.ErrParam, Message: "请指定自己所属的组织角色"}
+		}
+		req.TextOnly = true
+	}
 	slug := strings.TrimSpace(req.Name)
+	if req.OrganizationID != nil {
+		slug = "org-" + uuid.NewString()
+	}
 	if slug == "" {
 		slug = fmt.Sprintf("kb-%d", time.Now().UnixNano())
 	}
 	// 绑定当前默认嵌入模型名。向量维度由 embeddingDimension 决定。
 	embModel := req.EmbeddingModel
 	if embModel == "" {
-		embModel = s.defaultEmbeddingModel
+		embModel = s.activeEmbeddingModel()
 	}
 	kb := &model.KnowledgeBase{
-		Name:             req.Name,
+		OrganizationID: req.OrganizationID, Name: req.Name,
 		Description:      req.Description,
 		RAGWorkspaceSlug: slug,
+		TextOnly:         req.TextOnly,
 		EmbeddingModel:   embModel,
 		VectorDimension:  s.embeddingDimension,
 		CreatedBy:        userID,
@@ -324,6 +348,11 @@ func (s *KnowledgeService) UpdateKB(ctx context.Context, id int64, req request.U
 	}
 	kb.Name = req.Name
 	kb.Description = req.Description
+	if libraryScope(*kb) != "shared" {
+		kb.TextOnly = true
+	} else if req.TextOnly != nil {
+		kb.TextOnly = *req.TextOnly
+	}
 	if req.EmbeddingModel != "" {
 		kb.EmbeddingModel = req.EmbeddingModel
 	}
@@ -331,15 +360,15 @@ func (s *KnowledgeService) UpdateKB(ctx context.Context, id int64, req request.U
 		kb.VectorDimension = req.VectorDimension
 	}
 	if err := s.repo.UpdateKB(ctx, kb); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return errcode.AppError{Code: errcode.ErrConflict, Message: "知识库已变化，请刷新后重试"}
+		}
 		return errcode.AppError{Code: errcode.ErrUnknown, Message: "更新知识库失败: " + err.Error()}
 	}
 	return nil
 }
 
-// DeleteKB 删除知识库及其下所有内容。
-//
-// 先删向量再删数据库记录，避免向量删除失败产生孤儿数据。
-// 存储文件和 BM25 缓存由适配器异步管理。
+// DeleteKB 在同一事务删除分块、文章和知识库，失败时仍能检索原文。
 func (s *KnowledgeService) DeleteKB(ctx context.Context, id int64) error {
 	_, err := s.repo.FindKBByID(ctx, id)
 	if err != nil {
@@ -347,14 +376,6 @@ func (s *KnowledgeService) DeleteKB(ctx context.Context, id int64) error {
 			return errcode.AppError{Code: errcode.ErrNotFound, Message: "知识库不存在"}
 		}
 		return errcode.AppError{Code: errcode.ErrUnknown, Message: "查询知识库失败: " + err.Error()}
-	}
-
-	// 删除 pgvector 向量分块
-	if s.store != nil {
-		if err := s.store.DeleteByKB(ctx, id); err != nil {
-			slog.Warn("删除知识库向量分块失败", "kb_id", id, "error", err)
-			// 向量删除失败不阻塞数据库删除，由后续清理任务处理孤儿向量
-		}
 	}
 
 	return s.repo.DeleteKB(ctx, id)
@@ -379,10 +400,11 @@ func (s *KnowledgeService) ListKBs(ctx context.Context, keyword string) ([]respo
 
 	result := make([]response.KBResponse, len(kbs))
 	for i, kb := range kbs {
-		result[i] = response.KBResponse{
+		result[i] = response.KBResponse{Scope: libraryScope(kb),
 			ID:              kb.ID,
 			Name:            kb.Name,
 			Description:     kb.Description,
+			TextOnly:        kb.TextOnly,
 			EmbeddingModel:  kb.EmbeddingModel,
 			VectorDimension: kb.VectorDimension,
 			ArticleCount:    counts[kb.ID],
@@ -424,6 +446,47 @@ func (s *KnowledgeService) findArticle(ctx context.Context, id int64) (*model.Kn
 
 // CreateArticle 创建知识文章（草稿状态），返回创建后的文章（含自动生成的 ID）。
 func (s *KnowledgeService) CreateArticle(ctx context.Context, req request.CreateArticleRequest, userID int64) (*model.KnowledgeArticle, error) {
+	return s.createArticle(ctx, req, userID, nil)
+}
+
+// CreateAgentDraft 保存当前账号和轮次的调研草稿，重放返回已提交的业务记录。
+func (s *KnowledgeService) CreateAgentDraft(ctx context.Context, req request.CreateArticleRequest, userID int64, turnID, operationID string) (*model.KnowledgeArticle, error) {
+	if userID <= 0 || uuid.Validate(turnID) != nil || len(operationID) != 64 {
+		return nil, errcode.AppError{Code: errcode.ErrParam, Message: "缺少有效的草稿写入凭证"}
+	}
+	req.SourceType = model.SourceTypeDeepResearch
+	return s.createArticle(ctx, req, userID, &model.AgentDraftReceipt{OperationID: operationID, TurnID: turnID, CreatedBy: userID})
+}
+
+// CreateTurboDraft 将草稿和凭证加入消费工单的事务，发布时由正文生成文件。
+func (s *KnowledgeService) CreateTurboDraft(ctx context.Context, tx *gorm.DB, req request.CreateArticleRequest, userID int64, turnID, operationID string) (*model.KnowledgeArticle, error) {
+	repo := NewKnowledgeRepo(tx)
+	kb, err := repo.FindKBByID(ctx, req.KBID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.validateKBEmbeddingConfig(kb); err != nil {
+		return nil, err
+	}
+	req.SourceType = model.SourceTypeDeepResearch
+	article := newDraft(req, userID)
+	_, err = repo.CreateAgentDraft(ctx, article, model.AgentDraftReceipt{OperationID: operationID, TurnID: turnID, CreatedBy: userID})
+	return article, err
+}
+
+// AgentDraftArticleID 从提交凭证返回原文章 ID。文章随后被删除时仍可核实原写入。
+func (s *KnowledgeService) AgentDraftArticleID(ctx context.Context, userID int64, turnID, operationID string) (int64, error) {
+	if userID <= 0 || uuid.Validate(turnID) != nil || len(operationID) != 64 {
+		return 0, nil
+	}
+	receipt, err := s.repo.FindAgentDraftReceipt(ctx, model.AgentDraftReceipt{CreatedBy: userID, TurnID: turnID, OperationID: operationID})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return 0, nil
+	}
+	return receipt.ArticleID, err
+}
+
+func (s *KnowledgeService) createArticle(ctx context.Context, req request.CreateArticleRequest, userID int64, receipt *model.AgentDraftReceipt) (*model.KnowledgeArticle, error) {
 	kb, err := s.repo.FindKBByID(ctx, req.KBID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -435,40 +498,53 @@ func (s *KnowledgeService) CreateArticle(ctx context.Context, req request.Create
 		return nil, err
 	}
 
-	if err := s.checkTitleUnique(ctx, req.KBID, req.Title, 0); err != nil {
-		return nil, err
+	if receipt == nil {
+		if err := s.checkTitleUnique(ctx, req.KBID, req.Title, 0); err != nil {
+			return nil, err
+		}
 	}
 
-	sourceType := req.SourceType
-	if sourceType == 0 {
-		sourceType = 1
-	}
-	article := &model.KnowledgeArticle{
-		KBID:       req.KBID,
-		Title:       req.Title,
-		Content:     req.Content,
-		SourceType:  sourceType,
-		ArticleType: req.ArticleType, // 留空则发布时 LLM 补全
-		Tags:        marshalTags(req.Tags),
-		Status:      1,
-		CreatedBy:   userID,
-		WordCount:   len([]rune(req.Content)),
-	}
-	if err := s.repo.CreateArticle(ctx, article); err != nil {
+	article := newDraft(req, userID)
+	if receipt != nil {
+		created, err := s.repo.CreateAgentDraft(ctx, article, *receipt)
+		if errors.Is(err, errAgentDraftTitleConflict) || errors.Is(err, errAgentDraftGone) {
+			return nil, errcode.AppError{Code: errcode.ErrConflict, Message: err.Error()}
+		}
+		if err != nil {
+			return nil, errcode.AppError{Code: errcode.ErrUnknown, Message: "保存调研草稿失败"}
+		}
+		if !created {
+			return article, nil
+		}
+	} else if err := s.repo.CreateArticle(ctx, article); err != nil {
 		return nil, errcode.AppError{Code: errcode.ErrUnknown, Message: "创建文章失败: " + err.Error()}
 	}
 
 	// 先建后设路径：CreateArticle 拿到 ID 后再构造存储路径，避免 ID=0 缺陷。
-	fileKey := articleFile(req.KBID, slugify(article.Title), false)
-	article.MinioPath = minioBucket + "/" + fileKey
-	if err := s.repo.UpdateArticleMinioPath(ctx, article.ID, article.MinioPath); err != nil {
-		slog.Warn("更新文章存储路径失败", "article_id", article.ID, "error", err)
+	fileKey := articleFile(req.KBID, article.ID, false)
+	if receipt == nil {
+		article.MinioPath = minioBucket + "/" + fileKey
+		if err := s.repo.UpdateArticleMinioPath(ctx, article.ID, article.MinioPath); err != nil {
+			slog.Warn("更新文章存储路径失败", "article_id", article.ID, "error", err)
+		}
 	}
 	// 同步写入文件（文件为真相源，确保返回前文件已落盘）。
-	if err := s.uploadArticleFileSync(minioBucket, fileKey, formatArticleText(req.Title, req.Content), nil); err != nil {
+	if err := s.uploadArticleFileSync(ctx, minioBucket, fileKey, formatArticleText(req.Title, req.Content), nil); err != nil {
 		slog.Warn("同步写入文章文件失败，Content 仍存 DB 可回填", "article_id", article.ID, "error", err)
 	}
 	return article, nil
+}
+
+func newDraft(req request.CreateArticleRequest, userID int64) *model.KnowledgeArticle {
+	sourceType := req.SourceType
+	if sourceType == 0 {
+		sourceType = model.SourceTypeManual
+	}
+	return &model.KnowledgeArticle{
+		KBID: req.KBID, Title: req.Title, Content: req.Content, SourceType: sourceType,
+		ArticleType: req.ArticleType, Tags: marshalTags(req.Tags), Status: model.ArticleStatusDraft,
+		CreatedBy: userID, WordCount: len([]rune(req.Content)),
+	}
 }
 
 // UpdateArticle 更新文章（仅草稿/驳回/停用状态可编辑）。
@@ -488,8 +564,9 @@ func (s *KnowledgeService) UpdateArticle(ctx context.Context, id int64, req requ
 		}
 	}
 
-	newStatus := article.Status
-	if article.Status == model.ArticleStatusDisabled {
+	expectedStatus := article.Status
+	newStatus := expectedStatus
+	if expectedStatus == model.ArticleStatusDisabled {
 		newStatus = model.ArticleStatusDraft
 	}
 	article.Title = req.Title
@@ -500,14 +577,14 @@ func (s *KnowledgeService) UpdateArticle(ctx context.Context, id int64, req requ
 		article.ArticleType = req.ArticleType
 	}
 	article.Status = newStatus
-	if err := s.repo.UpdateArticle(ctx, article); err != nil {
-		return errcode.AppError{Code: errcode.ErrUnknown, Message: "更新文章失败: " + err.Error()}
-	}
-
-	// 路径基于 ID 稳定不变，标题变更不触发路径迁移；仅重传 .md 文件（内容已变）。
-	// 该函数仅允许草稿/驳回/停用态编辑，文件恒在 draft 目录。
-	s.uploadArticleFilesAsync(minioBucket, articleFile(article.KBID, slugify(article.Title), false), formatArticleText(req.Title, req.Content), nil)
-	return nil
+	draftFile := articleFile(article.KBID, article.ID, false)
+	article.MinioPath = minioBucket + "/" + draftFile
+	return s.repo.UpdateArticle(ctx, article, expectedStatus, func(_ *gorm.DB) error {
+		if err := s.uploadArticleFileSync(ctx, minioBucket, draftFile, formatArticleText(req.Title, req.Content), nil); err != nil {
+			return errcode.AppError{Code: errcode.ErrStorageUnavailable, Message: "保存草稿正文失败"}
+		}
+		return nil
+	})
 }
 
 // SubmitReview 提交审核（草稿→待审核）。
@@ -519,7 +596,7 @@ func (s *KnowledgeService) SubmitReview(ctx context.Context, id int64, userID in
 	if article.Status != model.ArticleStatusDraft {
 		return errcode.AppError{Code: errcode.ErrParam, Message: "仅草稿状态可提交审核"}
 	}
-	return s.repo.UpdateArticleStatus(ctx, id, int(model.ArticleStatusReviewing))
+	return s.repo.SubmitArticleReview(ctx, article)
 }
 
 // Review 审核文章（待审核→已通过/已驳回，精确字段更新避免脏写）。
@@ -531,29 +608,24 @@ func (s *KnowledgeService) Review(ctx context.Context, id int64, reviewerID int6
 	if article.Status != model.ArticleStatusReviewing {
 		return errcode.AppError{Code: errcode.ErrParam, Message: "仅待审核状态可审核"}
 	}
-	if req.Approved {
-		if err := s.repo.UpdateArticleReview(ctx, id, int(model.ArticleStatusApproved), reviewerID, ""); err != nil {
-			return err
+	status, comment := model.ArticleStatusApproved, ""
+	if !req.Approved {
+		if strings.TrimSpace(req.ReviewComment) == "" {
+			return errcode.AppError{Code: errcode.ErrParam, Message: "驳回时必须填写审核意见"}
 		}
-		if s.msgSvc != nil {
-			if err := s.msgSvc.NotifyKnowledgeReviewed(ctx, id, article.Title, article.CreatedBy, true, ""); err != nil {
-				slog.Warn("审核通过通知失败", "article_id", id, "error", err)
+		status, comment = model.ArticleStatusRejected, req.ReviewComment
+	}
+	return s.repo.UpdateArticleReview(ctx, article, status, reviewerID, comment, func(tx *gorm.DB) error {
+		if s.auditWriter != nil {
+			if err := s.auditWriter.WriteWithTx(ctx, tx, reviewerID, "knowledge.review", "knowledge_article", id, fmt.Sprintf(`{"approved":%t}`, req.Approved)); err != nil {
+				return err
 			}
 		}
-		return nil
-	}
-	if strings.TrimSpace(req.ReviewComment) == "" {
-		return errcode.AppError{Code: errcode.ErrParam, Message: "驳回时必须填写审核意见"}
-	}
-	if err := s.repo.UpdateArticleReview(ctx, id, int(model.ArticleStatusRejected), reviewerID, req.ReviewComment); err != nil {
-		return err
-	}
-	if s.msgSvc != nil {
-		if err := s.msgSvc.NotifyKnowledgeReviewed(ctx, id, article.Title, article.CreatedBy, false, req.ReviewComment); err != nil {
-			slog.Warn("审核驳回通知失败", "article_id", id, "error", err)
+		if s.msgSvc != nil {
+			return s.msgSvc.NotifyKnowledgeReviewed(ctx, tx, id, article.Title, article.CreatedBy, req.Approved, comment)
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // =============================================================================
@@ -574,20 +646,35 @@ func (s *KnowledgeService) Publish(ctx context.Context, id int64, publisherID in
 		return errcode.AppError{Code: errcode.ErrParam, Message: "仅已审核通过的文章可发布"}
 	}
 
-	rows, err := s.repo.UpdateArticleStatusCAS(ctx, id, int(model.ArticleStatusApproved), int(model.ArticleStatusPublished))
-	if err != nil {
-		return errcode.AppError{Code: errcode.ErrUnknown, Message: "更新文章状态失败: " + err.Error()}
-	}
-	if rows == 0 {
-		return errcode.AppError{Code: errcode.ErrParam, Message: "文章状态已变更，请刷新后重试"}
-	}
+	return s.republishFromApproved(ctx, article, publisherID, nil, nil)
+}
 
-	article.Status = model.ArticleStatusPublished
-	return s.republishFromApproved(ctx, article, publisherID)
+// ReviewTurboDraft 提交指定草稿版本的独立复核结果。
+func (s *KnowledgeService) ReviewTurboDraft(ctx context.Context, tx *gorm.DB, article *model.KnowledgeArticle, content string, approved bool) error {
+	status, comment := model.ArticleStatusRejected, "Turbo 复核未通过，需核查正文与来源"
+	if approved {
+		status, comment = model.ArticleStatusApproved, "Turbo 已复核正文与来源"
+	}
+	return NewKnowledgeRepo(tx).updateArticleVersion(ctx, article, model.ArticleStatusDraft,
+		map[string]any{"status": status, "reviewed_by": 0, "review_comment": comment, "content": content,
+			"word_count": len([]rune(content))}, func(tx *gorm.DB) error {
+			if s.auditWriter == nil {
+				return nil
+			}
+			return s.auditWriter.WriteWithTx(ctx, tx, 0, "knowledge.turbo.review", "knowledge_article", article.ID, fmt.Sprintf(`{"approved":%t}`, approved))
+		})
+}
+
+// PublishTurboApproved 复用标准发布管道，在提交前确认任务仍具备发布权。
+func (s *KnowledgeService) PublishTurboApproved(ctx context.Context, article *model.KnowledgeArticle, guard func(*gorm.DB) error, onIndexed func()) error {
+	if article.Status != model.ArticleStatusApproved {
+		return errcode.AppError{Code: errcode.ErrConflict, Message: "Turbo 草稿状态已变更"}
+	}
+	return s.republishFromApproved(ctx, article, 0, guard, onIndexed)
 }
 
 // republishFromApproved 上传正文到存储并入队异步处理（分块→embedding→pgvector）。Publish/Enable 共用。
-func (s *KnowledgeService) republishFromApproved(ctx context.Context, article *model.KnowledgeArticle, publisherID int64) error {
+func (s *KnowledgeService) republishFromApproved(ctx context.Context, article *model.KnowledgeArticle, publisherID int64, guard func(*gorm.DB) error, onIndexed func()) error {
 	if s.chunker == nil || s.embedder == nil || s.store == nil {
 		return errcode.AppError{Code: errcode.ErrRAGUnavailable, Message: "RAG 服务未初始化（缺少 Chunker/Embedding/VectorStore）"}
 	}
@@ -617,7 +704,7 @@ func (s *KnowledgeService) republishFromApproved(ctx context.Context, article *m
 		effectiveType = article.ArticleType // DB 列
 	}
 	needsCompletion := !IsAllowedType(effectiveType) // type 缺失/非法 → 需 LLM 补全 + 提工单
-	if needsCompletion && s.metaCompleter != nil {
+	if article.KnowledgeBase.OwnerID == nil && article.KnowledgeBase.OrganizationID == nil && needsCompletion && s.metaCompleter != nil {
 		completed, err := s.metaCompleter.Complete(ctx, article.Title, body, meta)
 		if err == nil {
 			meta = completed
@@ -637,8 +724,37 @@ func (s *KnowledgeService) republishFromApproved(ctx context.Context, article *m
 		article.Tags = marshalTags(meta.Tags)
 	}
 
+	// 文件准备完成后原子登记发布。存储或配置失败时保留原状态，可重新提交。
+	draftFile := articleFile(article.KBID, article.ID, false)
+	formatted := RenderArticleFile(meta, article.Title, body)
+	rows, err := s.repo.BeginArticlePublish(ctx, article, publisherID, minioBucket+"/"+draftFile, func(tx *gorm.DB) error {
+		if s.auditWriter != nil {
+			if err := s.auditWriter.WriteWithTx(ctx, tx, publisherID, "knowledge.publish", "knowledge_article", id, ""); err != nil {
+				return err
+			}
+		}
+		if s.storage == nil {
+			return nil
+		}
+		draftDir, filename := pathutil.SplitFileKey(draftFile)
+		if err := s.storage.UploadFile(ctx, minioBucket, draftDir, filename, strings.NewReader(formatted), int64(len(formatted)), "text/markdown"); err != nil {
+			return errcode.AppError{Code: errcode.ErrStorageUnavailable, Message: "上传文章正文失败: " + err.Error()}
+		}
+		return nil
+	}, guard)
+	if err != nil {
+		var appErr errcode.AppError
+		if errors.As(err, &appErr) {
+			return appErr
+		}
+		return errcode.AppError{Code: errcode.ErrUnknown, Message: "更新文章状态失败: " + err.Error()}
+	}
+	if rows == 0 {
+		return errcode.AppError{Code: errcode.ErrConflict, Message: "文章状态已变更，请刷新后重试"}
+	}
+
 	// LLM 补全触发时 → 提工单标记人工复核（nil-safe，失败仅记日志）
-	if needsCompletion && s.ticketCreator != nil {
+	if article.KnowledgeBase.OwnerID == nil && article.KnowledgeBase.OrganizationID == nil && needsCompletion && s.ticketCreator != nil {
 		articleID := article.ID
 		kbID := article.KBID
 		resolvedType := effectiveType
@@ -654,167 +770,120 @@ func (s *KnowledgeService) republishFromApproved(ctx context.Context, article *m
 		}
 	}
 
-	// 发布前文件位于 draft 目录；嵌入成功后由处理器回调移到 published 目录。
-	draftFile := articleFile(article.KBID, slugify(article.Title), false)
-	formatted := RenderArticleFile(meta, article.Title, body)
-
-	// 同步上传正文到存储（扁平 .md 文件），确保处理器取任务时文件已就位
-	if s.storage != nil {
-		draftDir := articleFileDir(article.KBID, false)
-		if err := s.storage.UploadFile(ctx, minioBucket, draftDir, articleFileName(slugify(article.Title)), strings.NewReader(formatted), int64(len(formatted)), "text/markdown"); err != nil {
-			return errcode.AppError{Code: errcode.ErrStorageUnavailable, Message: "上传文章正文失败: " + err.Error()}
-		}
-	}
-
-	// 更新文章状态（MinioPath 指向 draft .md；嵌入成功后回调改为 published）
-	article.Status = model.ArticleStatusPublished
-	article.PublishedBy = &publisherID
-	article.ProcessStatus = "processing"
 	article.MinioPath = minioBucket + "/" + draftFile
-	if err := s.repo.UpdateArticle(ctx, article); err != nil {
-		return errcode.AppError{Code: errcode.ErrUnknown, Message: "更新文章状态失败: " + err.Error()}
-	}
-
-	// 提交异步处理任务（Key 为完整 .md 文件路径，处理器用 DownloadFile 读取）
-	task := rag.ProcessTask{
-		ArticleID:      id,
-		KBID:           article.KBID,
-		Bucket:         minioBucket,
-		Key:            draftFile,
-		FileType:       "txt",
-		EmbeddingModel: s.effectiveEmbeddingModel(article.KnowledgeBase.EmbeddingModel),
-		OnStatusChange: func(aID int64, status, errMsg string) {
-			s.onPublishComplete(context.Background(), aID, status, errMsg)
-			if status == "completed" {
-				// 嵌入成功 → draft→published 单文件移动 → 更新路径 → 触发 BM25 重建
-				// 图片在全局 image/ 目录，不随发布移动（draft 与 published 共享同一图片）。
-				publishedFile := articleFile(article.KBID, slugify(article.Title), true)
-				if err := s.moveArticleFile(minioBucket, draftFile, publishedFile); err == nil {
-					_ = s.repo.UpdateArticleMinioPath(context.Background(), aID, minioBucket+"/"+publishedFile)
-				}
-				if s.onKBChanged != nil {
-					s.onKBChanged(article.KBID)
-				}
-			}
-		},
-		OnMetrics: func(aID int64, wordCount, chunkCount int) {
-			s.onProcessMetrics(context.Background(), aID, wordCount, chunkCount)
-		},
-		Finalize: s.finalizeArticleVectors,
-	}
-	if err := s.processor.Submit(task); err != nil {
-		return errcode.AppError{Code: errcode.ErrUnknown, Message: "提交处理任务失败: " + err.Error()}
-	}
-
-	// 审计：发布文章
-	if s.auditWriter != nil {
-		s.auditWriter.Write(ctx, publisherID, "knowledge.publish", "knowledge_article", id, "")
+	article.Status = model.ArticleStatusPublished
+	article.ProcessingVersion++
+	article.ProcessRetryCount = 0
+	submitErr := s.submitArticleProcessing(article, onIndexed)
+	if submitErr != nil {
+		return errcode.AppError{Code: errcode.ErrUnknown, Message: "提交处理任务失败: " + submitErr.Error()}
 	}
 	return nil
 }
 
-// CreateAndPublish 创建文章并自动发布（agent 自迭代闭环）。
-// 绕过 SubmitReview/Review/Publish 三道人工关卡，Draft→Published 直达。
-// 标题精确去重 + 语义去重（相似度 > 阈值则拒绝，提示更新已有文章）。
-// 仅用于 SourceType=DeepResearch（agent 写回）；人工创建仍走 CreateArticle + 审核。
-func (s *KnowledgeService) CreateAndPublish(ctx context.Context, req request.CreateArticleRequest, userID int64) (*model.KnowledgeArticle, error) {
-	// CreateArticle 含校验 + 标题去重 + 写 DB(Draft) + 写 draft/ 文件。
-	article, err := s.CreateArticle(ctx, req, userID)
-	if err != nil {
-		return nil, err
-	}
-	// 语义去重：embed 标题 + 首段，搜 KB 内已发布文章，相似度过高则拒绝。
-	if err := s.checkSemanticDuplicate(ctx, article); err != nil {
-		// 去重失败 → 删除刚建的 Draft（回滚），返回冲突提示 agent 用 update。
-		_ = s.repo.DeleteArticle(ctx, article.ID)
-		return nil, err
-	}
-	// 加载 KnowledgeBase 关联（republishFromApproved 依赖 article.KnowledgeBase）。
-	full, err := s.repo.FindArticleByID(ctx, article.ID)
-	if err != nil {
-		return nil, errcode.AppError{Code: errcode.ErrUnknown, Message: "重新加载文章失败: " + err.Error()}
-	}
-	// republishFromApproved 内部设 Status=Published + processor.Submit 异步 embed + reindex。
-	if err := s.republishFromApproved(ctx, full, userID); err != nil {
-		return nil, err
-	}
-	full.Status = model.ArticleStatusPublished
-	return full, nil
-}
-
-// UpdateAndRepublish 更新已发布文章正文并重新进入发布管道（agent 自迭代闭环）。
-// 放开 Published 状态的编辑限制（UpdateArticle 仅允许 Draft/Rejected/Disabled）。
-// 保持 Published 状态不变，直接重走 republishFromApproved（增量 reindex，复用 hash 跳过未变 chunk）。
-func (s *KnowledgeService) UpdateAndRepublish(ctx context.Context, id int64, req request.UpdateArticleRequest, userID int64) error {
+// Reindex 重新处理已发布正文，保持旧分块可查直至替换成功。
+func (s *KnowledgeService) Reindex(ctx context.Context, id, actorID int64) error {
 	article, err := s.findArticle(ctx, id)
 	if err != nil {
 		return err
 	}
-	// 标题变更检查唯一性（防 slug 冲突）。
-	if req.Title != article.Title {
-		if err := s.checkTitleUnique(ctx, article.KBID, req.Title, id); err != nil {
-			return err
+	if article.Status != model.ArticleStatusPublished || article.ProcessStatus != "completed" {
+		return errcode.AppError{Code: errcode.ErrConflict, Message: "仅已发布且索引完成的文章可在线重建"}
+	}
+	if s.processor == nil {
+		return errcode.AppError{Code: errcode.ErrUnknown, Message: "文档处理器未初始化"}
+	}
+	claimed, err := s.repo.BeginOnlineReindex(ctx, article, func(tx *gorm.DB) error {
+		if s.auditWriter == nil {
+			return nil
 		}
-	}
-	// 更新正文字段（不回退状态，保持 Published）。
-	article.Title = req.Title
-	article.Content = req.Content
-	article.WordCount = len([]rune(req.Content))
-	article.Tags = marshalTags(req.Tags)
-	if req.ArticleType != "" {
-		article.ArticleType = req.ArticleType
-	}
-	if err := s.repo.UpdateArticle(ctx, article); err != nil {
-		return errcode.AppError{Code: errcode.ErrUnknown, Message: "更新文章失败: " + err.Error()}
-	}
-	// 重传 draft/ 正文文件（republishFromApproved 从 draft/ 读取）。
-	draftFile := articleFile(article.KBID, slugify(article.Title), false)
-	s.uploadArticleFilesAsync(minioBucket, draftFile, formatArticleText(req.Title, req.Content), nil)
-	// 重走发布管道：chunk→embed→ReplaceVectors（增量 reindex）。
-	return s.republishFromApproved(ctx, article, userID)
-}
-
-// checkSemanticDuplicate 语义去重——embed 文章标题+首段，搜 KB 内已发布文章。
-// 相似度 > 0.92 视为重复，返回冲突错误（提示 agent 用 update 而非 create）。
-func (s *KnowledgeService) checkSemanticDuplicate(ctx context.Context, article *model.KnowledgeArticle) error {
-	if s.embedder == nil || s.store == nil {
-		return nil // RAG 未初始化时跳过语义去重（降级为仅标题去重）
-	}
-	// embed 标题 + 首段（取前 200 字符，控制 embedding 成本）。
-	probe := article.Title
-	if len([]rune(article.Content)) > 200 {
-		probe += " " + string([]rune(article.Content)[:200])
-	} else {
-		probe += " " + article.Content
-	}
-	kb, err := s.repo.FindKBByID(ctx, article.KBID)
+		return s.auditWriter.WriteWithTx(ctx, tx, actorID, "knowledge.reindex", "knowledge_article", id, "")
+	})
 	if err != nil {
-		return nil // KB 查询失败不阻塞创建（降级）
+		return errcode.AppError{Code: errcode.ErrUnknown, Message: "登记重建任务失败: " + err.Error()}
 	}
-	model := s.effectiveEmbeddingModel(kb.EmbeddingModel)
-	vecs, _, err := s.embedder.Embed(ctx, []string{probe}, model)
-	if err != nil || len(vecs) == 0 {
-		slog.Warn("语义去重 embedding 失败，降级跳过", "article_id", article.ID, "error", err)
-		return nil
+	if !claimed {
+		return errcode.AppError{Code: errcode.ErrConflict, Message: "文章状态已变更或缺少可用分块"}
 	}
-	results, err := s.store.CosineSearch(ctx, article.KBID, vecs[0], 5)
-	if err != nil {
-		slog.Warn("语义去重检索失败，降级跳过", "article_id", article.ID, "error", err)
-		return nil
-	}
-	for _, r := range results {
-		if r.ArticleID == article.ID {
-			continue // 排除自身
-		}
-		if r.Score >= 0.92 {
-			return errcode.AppError{Code: errcode.ErrConflict,
-				Message: fmt.Sprintf("存在高度相似文章 (ID=%d, score=%.3f)，请用 kb(action=update) 更新而非新建", r.ArticleID, r.Score)}
-		}
+	article.ProcessingVersion++
+	article.ProcessRetryCount = 0
+	if err := s.submitArticleProcessing(article, nil); err != nil {
+		return errcode.AppError{Code: errcode.ErrUnknown, Message: "提交处理任务失败: " + err.Error()}
 	}
 	return nil
 }
 
-// Disable 停用文章——从 pgvector 删除向量，清零 chunk 计数，触发 BM25 重建。
+// submitArticleProcessing 让发布、在线重建和重试任务共用正文来源与索引收尾。
+func (s *KnowledgeService) submitArticleProcessing(article *model.KnowledgeArticle, onIndexed func()) error {
+	submitted := time.Now()
+	task := rag.ProcessTask{
+		ArticleID: article.ID,
+		KBID:      article.KBID,
+		Content:   formatArticleText(article.Title, article.Content),
+		FileType:  "txt",
+		AllowsEmbedding: func(ctx context.Context, kbID int64) (bool, error) {
+			// 后台队列没有请求身份。私库只建文本索引，不调用外部向量服务。
+			if article.KnowledgeBase.OwnerID != nil || article.KnowledgeBase.OrganizationID != nil {
+				return false, nil
+			}
+			return s.AllowsEmbedding(ctx, kbID)
+		},
+		EmbeddingModel: s.effectiveEmbeddingModel(article.KnowledgeBase.EmbeddingModel),
+		Advance: func(ctx context.Context, status string) (bool, error) {
+			return s.repo.UpdateProcessing(ctx, article, map[string]any{"process_status": status})
+		},
+		OnStatusChange: func(_ int64, status, errMsg string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if status == "completed" {
+				metrics.Observe(metrics.IndexingJob, submitted, nil)
+				if onIndexed != nil {
+					onIndexed()
+				}
+				s.finishPublishedFile(ctx, article)
+				return
+			}
+			if s.updateProcessStatus(ctx, article, status, errMsg) && status == "failed" {
+				metrics.Observe(metrics.IndexingJob, submitted, errors.New(errMsg))
+			}
+		},
+		OnInterrupted: func(_ int64) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			// 关闭导致的中断不消耗失败重试次数，当前版本在下次扫描时可领用。
+			_, err := s.repo.UpdateProcessing(ctx, article, map[string]any{
+				"process_status": "failed", "process_error": "服务关闭，等待恢复索引",
+				"next_retry_at": gorm.Expr("now()"),
+			})
+			if err != nil {
+				slog.Warn("安排中断的文档任务恢复失败", "article_id", article.ID, "error", err)
+			}
+		},
+		Finalize: func(ctx context.Context, _ int64, wordCount int, chunks []adapter.VectorChunk) error {
+			return s.finalizeArticleVectors(ctx, article, wordCount, chunks)
+		},
+	}
+	if s.storage != nil {
+		task.Bucket, task.Key = minioBucket, strings.TrimPrefix(article.MinioPath, minioBucket+"/")
+	}
+	err := s.processor.Submit(task)
+	if !errors.Is(err, rag.ErrProcessQueueFull) {
+		return err
+	}
+	// 尚未开始处理，登记等待时间，重试次数只由实际执行失败增加。
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	current, saveErr := s.repo.UpdateProcessing(ctx, article, map[string]any{"next_retry_at": gorm.Expr("now()")})
+	if saveErr != nil {
+		return fmt.Errorf("登记待入队任务失败: %w", saveErr)
+	}
+	if !current {
+		return errors.New("登记待入队任务时文章状态已变更")
+	}
+	return nil
+}
+
+// Disable 停用文章，保留分块供重新启用，发布状态和索引版本同步提交。
 func (s *KnowledgeService) Disable(ctx context.Context, id int64, operatorID int64) error {
 	article, err := s.findArticle(ctx, id)
 	if err != nil {
@@ -823,30 +892,52 @@ func (s *KnowledgeService) Disable(ctx context.Context, id int64, operatorID int
 	if article.Status != model.ArticleStatusPublished {
 		return errcode.AppError{Code: errcode.ErrParam, Message: "仅已发布状态可停用"}
 	}
+	afterCommit, err := s.disableArticle(ctx, s.repo, article, operatorID)
+	if err == nil {
+		afterCommit()
+	}
+	return err
+}
 
-	// 停用时不删向量——搜索侧通过 status 过滤，保留以支持增量 embedding。
-	// .md 单文件异步从 published 移回 draft，移动成功后更新 MinioPath（非阻塞；图片在全局 image/ 目录不受影响）。
-	publishedFile := articleFile(article.KBID, slugify(article.Title), true)
-	draftFile := articleFile(article.KBID, slugify(article.Title), false)
-	go func() {
-		if err := s.moveArticleFile(minioBucket, publishedFile, draftFile); err == nil {
-			_ = s.repo.UpdateArticleMinioPath(context.Background(), id, minioBucket+"/"+draftFile)
-		} else {
-			slog.Warn("停用迁移文件失败", "article_id", id, "error", err)
+// DisableWithdrawn 与来源核验共用事务。调用方仅在外层提交后清理旧文件并通知索引。
+func (s *KnowledgeService) DisableWithdrawn(ctx context.Context, tx *gorm.DB, article *model.KnowledgeArticle) (func(), error) {
+	return s.disableArticle(ctx, NewKnowledgeRepo(tx), article, 0)
+}
+
+func (s *KnowledgeService) disableArticle(ctx context.Context, repo knowledgeRepo, article *model.KnowledgeArticle, operatorID int64) (func(), error) {
+	id := article.ID
+	publishedFile := articleFile(article.KBID, article.ID, true)
+	if key := revisionFile(article); key != "" {
+		publishedFile = key
+	}
+	draftFile := articleFile(article.KBID, article.ID, false)
+	copied := false
+	if err := repo.UpdateArticleDisable(ctx, article, func(tx *gorm.DB) error {
+		if s.auditWriter != nil {
+			if err := s.auditWriter.WriteWithTx(ctx, tx, operatorID, "knowledge.disable", "knowledge_article", id, ""); err != nil {
+				return err
+			}
 		}
-	}()
-
-	if err := s.repo.UpdateArticleDisable(ctx, id); err != nil {
-		return errcode.AppError{Code: errcode.ErrUnknown, Message: "更新文章状态失败: " + err.Error()}
+		// 历史标题路径可能由多篇文章共享，只搬移当前文章的独立文件。
+		if article.MinioPath == minioBucket+"/"+publishedFile {
+			if err := s.copyArticleFile(ctx, minioBucket, publishedFile, draftFile); err != nil {
+				return errcode.AppError{Code: errcode.ErrStorageUnavailable, Message: "停用时保存草稿正文失败"}
+			}
+			copied = true
+			return NewKnowledgeRepo(tx).UpdateArticleMinioPath(ctx, id, minioBucket+"/"+draftFile)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
-
-	if s.auditWriter != nil {
-		s.auditWriter.Write(ctx, operatorID, "knowledge.disable", "knowledge_article", id, "")
-	}
-	if s.onKBChanged != nil {
-		go s.onKBChanged(article.KBID)
-	}
-	return nil
+	return func() {
+		if copied {
+			s.cleanupSupersededArticleFile(id, publishedFile, draftFile)
+		}
+		if s.onKBChanged != nil {
+			s.onKBChanged(article.KBID)
+		}
+	}, nil
 }
 
 // Enable 启用已停用文章——重新执行分块→embedding→pgvector 写入并发布。
@@ -858,8 +949,7 @@ func (s *KnowledgeService) Enable(ctx context.Context, id int64, publisherID int
 	if article.Status != model.ArticleStatusDisabled {
 		return errcode.AppError{Code: errcode.ErrParam, Message: "仅已停用状态的文章可启用"}
 	}
-	article.Status = model.ArticleStatusApproved
-	return s.republishFromApproved(ctx, article, publisherID)
+	return s.republishFromApproved(ctx, article, publisherID, nil, nil)
 }
 
 // DeleteArticle 删除文章（任意状态均可删除，存储清理异步执行）。
@@ -868,8 +958,14 @@ func (s *KnowledgeService) DeleteArticle(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
+	if err := s.repo.DeleteArticle(ctx, id); err != nil {
+		return err
+	}
 	go s.cleanupArticleFiles(article)
-	return s.repo.DeleteArticle(ctx, id)
+	if s.onKBChanged != nil {
+		s.onKBChanged(article.KBID)
+	}
+	return nil
 }
 
 // =============================================================================
@@ -884,9 +980,9 @@ func toArticleResponse(a model.KnowledgeArticle, userNames map[int64]string) res
 		Status: a.Status, StatusText: model.ArticleStatusText(a.Status),
 		SourceType: a.SourceType, SourceTypeText: model.ArticleSourceTypeText(a.SourceType),
 		ArticleType: a.ArticleType,
-		FileType: a.FileType, MinioPath: a.MinioPath,
+		FileType:    a.FileType, MinioPath: a.MinioPath,
 		WordCount: a.WordCount, ChunkCount: a.ChunkCount,
-		ProcessStatus: a.ProcessStatus, ProcessError: a.ProcessError,
+		ProcessStatus: a.ProcessStatus, ProcessError: a.ProcessError, ServingPreviousIndex: a.ServingPreviousIndex,
 		CreatedBy: a.CreatedBy, CreatedByName: userNames[a.CreatedBy],
 		ReviewedBy: a.ReviewedBy, PublishedBy: a.PublishedBy,
 		PublishedByName: userNames[ptrVal(a.PublishedBy)],
@@ -909,6 +1005,47 @@ func (s *KnowledgeService) ListArticles(ctx context.Context, kbID int64, status 
 	}
 
 	return &response.ArticleListResponse{Articles: result, Total: total}, nil
+}
+
+// ListPublishedCatalog 返回 Agent 目录页。管理端的文章详情通过独立接口读取。
+func (s *KnowledgeService) ListPublishedCatalog(ctx context.Context, kbID int64, filter rag.MetaFilter, limit, offset int) (*response.ArticleListResponse, error) {
+	articles, total, err := s.repo.ListPublishedCatalog(ctx, kbID, filter, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]response.ArticleResponse, len(articles))
+	for i, article := range articles {
+		result[i] = toArticleResponse(article, nil)
+	}
+	return &response.ArticleListResponse{Articles: result, Total: total}, nil
+}
+
+// PublishedByTitle 仅在指定库内唯一命中时交付已发布正文。
+func (s *KnowledgeService) PublishedByTitle(ctx context.Context, kbID int64, title string) (article *model.KnowledgeArticle, ambiguous bool, err error) {
+	rows, err := s.repo.PublishedByTitle(ctx, kbID, title)
+	if err != nil || len(rows) != 1 {
+		return nil, len(rows) > 1, err
+	}
+	return &rows[0], false, nil
+}
+
+// ReadPublishedBodies 读取 Agent 所需的正文和元数据，摘要长度按 Unicode 字符计算。
+func (s *KnowledgeService) ReadPublishedBodies(ctx context.Context, kbID int64, ids []int64, maxChars int) ([]response.ArticleResponse, error) {
+	articles, err := s.repo.ReadPublishedBodies(ctx, kbID, ids, maxChars)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]response.ArticleResponse, len(articles))
+	for i, article := range articles {
+		if maxChars > 0 && len(article.Content) > maxChars {
+			content := []rune(article.Content)
+			if len(content) > maxChars {
+				article.Content = string(content[:maxChars]) + "\n..."
+			}
+		}
+		result[i] = toArticleResponse(article, nil)
+	}
+	return result, nil
 }
 
 // GetArticleDetail 获取文章详情（含切片）。
@@ -944,8 +1081,8 @@ func (s *KnowledgeService) GetArticleDetail(ctx context.Context, id int64) (*res
 // =============================================================================
 
 // UploadDocuments 上传文档到知识库（解析→创建文章，分块/embedding 推迟到 Publish）。
-func (s *KnowledgeService) UploadDocuments(ctx context.Context, kbID int64, userID int64, filename string, fileType string, fileSize int64, tags []string, content io.Reader) (*model.KnowledgeArticle, error) {
-	_, err := s.repo.FindKBByID(ctx, kbID)
+func (s *KnowledgeService) UploadDocuments(ctx context.Context, kbID int64, userID int64, filename string, fileType string, fileSize int64, tags []string, content io.ReaderAt) (*model.KnowledgeArticle, error) {
+	kb, err := s.repo.FindKBByID(ctx, kbID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, errcode.AppError{Code: errcode.ErrNotFound, Message: "知识库不存在"}
@@ -953,6 +1090,10 @@ func (s *KnowledgeService) UploadDocuments(ctx context.Context, kbID int64, user
 		return nil, errcode.AppError{Code: errcode.ErrUnknown, Message: "查询知识库失败: " + err.Error()}
 	}
 
+	// 解析器会把图片写入共享公开目录，私库在附件分域完成前只接收正文。
+	if kb.OwnerID != nil || kb.OrganizationID != nil {
+		return nil, errcode.AppError{Code: errcode.ErrParam, Message: "私有知识库暂不支持文件上传，请使用文本正文"}
+	}
 	if !allowedDocumentTypes[fileType] {
 		return nil, errcode.AppError{Code: errcode.ErrParam, Message: "不支持的文件格式: " + fileType + "（支持: pdf/docx/xlsx/pptx/md/txt/jpg/png/gif/bmp/webp）"}
 	}
@@ -970,18 +1111,14 @@ func (s *KnowledgeService) UploadDocuments(ctx context.Context, kbID int64, user
 		return nil, err
 	}
 
-	data, err := io.ReadAll(io.LimitReader(content, s.maxUploadSize))
-	if err != nil {
-		return nil, errcode.AppError{Code: errcode.ErrUnknown, Message: "读取上传文件失败: " + err.Error()}
-	}
-	if len(data) == 0 {
+	if fileSize <= 0 {
 		return nil, errcode.AppError{Code: errcode.ErrParam, Message: "文件内容为空"}
 	}
 
 	if s.docParser == nil {
 		return nil, errcode.AppError{Code: errcode.ErrUnknown, Message: "文档解析器未初始化"}
 	}
-	result, err := s.docParser.Parse(bytes.NewReader(data), fileType)
+	result, err := s.docParser.ParseSizedContext(ctx, content, fileSize, fileType)
 	if err != nil {
 		return nil, errcode.AppError{Code: errcode.ErrParam, Message: "文档解析失败: " + err.Error()}
 	}
@@ -1007,12 +1144,14 @@ func (s *KnowledgeService) UploadDocuments(ctx context.Context, kbID int64, user
 		return nil, errcode.AppError{Code: errcode.ErrUnknown, Message: "创建文章失败: " + err.Error()}
 	}
 
-	fileKey := articleFile(kbID, slugify(article.Title), false)
+	fileKey := articleFile(kbID, article.ID, false)
 	article.MinioPath = minioBucket + "/" + fileKey
 	if err := s.repo.UpdateArticleMinioPath(ctx, article.ID, article.MinioPath); err != nil {
 		slog.Warn("更新文章存储路径失败", "article_id", article.ID, "error", err)
 	}
-	s.uploadArticleFilesAsync(minioBucket, fileKey, formatArticleText(title, text), result.Images)
+	if err := s.uploadArticleFileSync(ctx, minioBucket, fileKey, formatArticleText(title, text), result.Images); err != nil {
+		slog.Warn("写入文档草稿文件失败，正文可从数据库恢复", "article_id", article.ID, "error", err)
+	}
 
 	// 文件上传后提工单标记人工复核（解析内容可能残缺，需人工确认）
 	if s.ticketCreator != nil {
@@ -1058,19 +1197,18 @@ func (s *KnowledgeService) UploadAsset(ctx context.Context, filename string, con
 	}
 	ext := filepath.Ext(filename)
 	storedName := uuid.NewString() + ext
-	if err := s.storage.UploadFile(ctx, minioBucket, "article-assets", storedName, reader, size, contentType); err != nil {
+	if err := s.storage.UploadFile(ctx, minioBucket, articleAssetsDir, storedName, reader, size, contentType); err != nil {
 		return "", errcode.AppError{Code: errcode.ErrUnknown, Message: "文件上传失败: " + err.Error()}
 	}
 	return storedName, nil
 }
 
-// AssetLocalPath 返回 article-assets 目录下指定文件的本地路径（供下载代理 ServeFile）。
-// MinIO 模式返回预签名 URL；Local 模式返回绝对路径。
-func (s *KnowledgeService) AssetLocalPath(ctx context.Context, filename string) (string, error) {
+// openStoredFile 打开应用管理的文件，供 HTTP 接口按需读取。
+func (s *KnowledgeService) openStoredFile(ctx context.Context, dir, filename string) (*storage.File, error) {
 	if s.storage == nil {
-		return "", errcode.AppError{Code: errcode.ErrUnknown, Message: "存储未初始化"}
+		return nil, errcode.AppError{Code: errcode.ErrStorageUnavailable, Message: "存储未初始化"}
 	}
-	return s.storage.GetFileURL(ctx, minioBucket, "article-assets", filename)
+	return s.storage.DownloadFile(ctx, minioBucket, dir, filename)
 }
 
 // GetDocumentStatus 查询文档处理状态。
@@ -1099,35 +1237,22 @@ func (s *KnowledgeService) RetryDocument(ctx context.Context, kbID int64, articl
 	if article.KBID != kbID {
 		return errcode.AppError{Code: errcode.ErrNotFound, Message: "文章不属于指定知识库"}
 	}
-	if article.ProcessStatus != "failed" {
+	if article.Status == model.ArticleStatusDisabled || article.ProcessStatus != "failed" {
 		return errcode.AppError{Code: errcode.ErrParam, Message: "仅处理失败的文章可重试"}
 	}
 	if s.processor == nil {
 		return errcode.AppError{Code: errcode.ErrUnknown, Message: "文档处理器未初始化"}
 	}
 
-	// CAS 声明归属：failed→pending，仅首个声明者通过（并发手动重试时另一者获 rows==0）。
-	rows, err := s.repo.UpdateArticleProcessStatusCAS(ctx, articleID, "failed", "pending", "")
+	rows, err := s.repo.ClaimArticleProcessing(ctx, article)
 	if err != nil {
-		slog.Warn("声明文章处理归属失败，不阻断主流程", "article_id", articleID, "error", err)
+		return errcode.AppError{Code: errcode.ErrUnknown, Message: "声明文章处理归属失败: " + err.Error()}
 	}
 	if rows == 0 {
 		return errcode.AppError{Code: errcode.ErrParam, Message: "文章状态已变更，请刷新后重试"}
 	}
-	task := rag.ProcessTask{
-		ArticleID:      articleID,
-		KBID:           article.KBID,
-		Content:        article.Content,
-		EmbeddingModel: s.effectiveEmbeddingModel(article.KnowledgeBase.EmbeddingModel),
-		OnStatusChange: func(aID int64, status, errMsg string) {
-			s.onProcessStatusChange(context.Background(), aID, status, errMsg)
-		},
-		OnMetrics: func(aID int64, wordCount, chunkCount int) {
-			s.onProcessMetrics(context.Background(), aID, wordCount, chunkCount)
-		},
-		Finalize: s.finalizeArticleVectors,
-	}
-	if err := s.processor.Submit(task); err != nil {
+	article.ProcessingVersion++
+	if err := s.submitArticleProcessing(article, nil); err != nil {
 		return errcode.AppError{Code: errcode.ErrUnknown, Message: "提交处理任务失败: " + err.Error()}
 	}
 	return nil
@@ -1137,47 +1262,22 @@ func (s *KnowledgeService) RetryDocument(ctx context.Context, kbID int64, articl
 // 辅助函数
 // =============================================================================
 
-// onProcessStatusChange 更新文档处理状态，失败时调度重试。
-func (s *KnowledgeService) onProcessStatusChange(ctx context.Context, aID int64, status, errMsg string) {
+// updateProcessStatus 只记录当前任务的状态，失败时在同一次更新中安排重试。
+func (s *KnowledgeService) updateProcessStatus(ctx context.Context, article *model.KnowledgeArticle, status, errMsg string) bool {
+	fields := map[string]any{"process_status": status}
 	if status == "failed" {
-		s.handleProcessFailure(ctx, aID, errMsg)
-		return
+		fields["process_error"] = errMsg
+		fields["next_retry_at"] = nil
+		if article.ProcessRetryCount < s.maxRetries {
+			fields["next_retry_at"] = time.Now().Add(s.retryBaseDelay << article.ProcessRetryCount)
+			fields["process_retry_count"] = gorm.Expr("process_retry_count + 1")
+		}
 	}
-	if err := s.repo.UpdateArticleProcessStatus(ctx, aID, status, errMsg); err != nil {
-		slog.Warn("更新文档处理状态失败", "article_id", aID, "status", status, "error", err)
-	}
-}
-
-// onPublishComplete 发布完成回调（失败时调度重试）。
-func (s *KnowledgeService) onPublishComplete(ctx context.Context, aID int64, status, errMsg string) {
-	switch status {
-	case "completed":
-		_ = s.repo.UpdateArticleProcessStatus(ctx, aID, "completed", "")
-	case "failed":
-		s.handleProcessFailure(ctx, aID, errMsg)
-	}
-}
-
-// handleProcessFailure 记录失败并调度重试(最多 maxRetries 次,指数退避)。
-func (s *KnowledgeService) handleProcessFailure(ctx context.Context, aID int64, errMsg string) {
-	article, err := s.repo.FindArticleByID(ctx, aID)
+	current, err := s.repo.UpdateProcessing(ctx, article, fields)
 	if err != nil {
-		slog.Warn("查询失败文章重试状态失败", "article_id", aID, "error", err)
-		_ = s.repo.UpdateArticleProcessStatus(ctx, aID, "failed", errMsg)
-		return
+		slog.Warn("更新文档处理状态失败", "article_id", article.ID, "status", status, "error", err)
 	}
-	if article.ProcessRetryCount >= s.maxRetries {
-		_ = s.repo.MarkArticleFailedTerminal(ctx, aID, errMsg)
-		slog.Warn("文档处理失败，已达最大重试次数", "article_id", aID, "retries", article.ProcessRetryCount)
-		return
-	}
-	backoff := s.retryBaseDelay << article.ProcessRetryCount // 30s * 2^count
-	nextRetryAt := time.Now().Add(backoff)
-	if err := s.repo.ScheduleArticleRetry(ctx, aID, errMsg, nextRetryAt); err != nil {
-		slog.Warn("调度文章重试失败", "article_id", aID, "error", err)
-	} else {
-		slog.Info("文档处理失败，已调度重试", "article_id", aID, "retry_count", article.ProcessRetryCount+1, "next_retry_at", nextRetryAt)
-	}
+	return current && err == nil
 }
 
 // StartRetryScanner 轮询到期失败的文档并重新提交处理。阻塞,应在 goroutine 中调用。
@@ -1201,9 +1301,13 @@ func (s *KnowledgeService) StartRetryScanner(ctx context.Context, interval time.
 	}
 }
 
-// scanAndRetry 拾取到期失败文章 + 停滞处理中文章并重新提交。
+// scanAndRetry 拾取待入队、到期重试和停滞的任务。
 func (s *KnowledgeService) scanAndRetry(ctx context.Context) {
-	articles, err := s.repo.ListArticlesForRetry(ctx, 10, time.Now().Add(-stuckProcessingThreshold))
+	limit := min(10, s.processor.FreeQueueSlots())
+	if limit == 0 {
+		return
+	}
+	articles, err := s.repo.ListArticlesForRetry(ctx, limit, time.Now().Add(-stuckProcessingThreshold))
 	if err != nil {
 		slog.Warn("查询待重试文章失败", "error", err)
 		return
@@ -1211,7 +1315,7 @@ func (s *KnowledgeService) scanAndRetry(ctx context.Context) {
 	for _, article := range articles {
 		// CAS 声明归属：仅首个声明者通过（failed→processing 或 stuck→processing），
 		// 其余跳过，避免并发双写导致"索引已写但状态被另一任务覆盖为 failed"。
-		rows, err := s.repo.UpdateArticleProcessStatusCAS(ctx, article.ID, article.ProcessStatus, "processing", "")
+		rows, err := s.repo.ClaimArticleProcessing(ctx, &article)
 		if err != nil {
 			slog.Warn("声明文章处理归属失败", "article_id", article.ID, "error", err)
 			continue
@@ -1219,58 +1323,60 @@ func (s *KnowledgeService) scanAndRetry(ctx context.Context) {
 		if rows == 0 {
 			continue // 另一 worker 已声明，跳过
 		}
-		task := rag.ProcessTask{
-			ArticleID:      article.ID,
-			KBID:           article.KBID,
-			Content:        article.Content,
-			EmbeddingModel: s.effectiveEmbeddingModel(article.KnowledgeBase.EmbeddingModel),
-			OnStatusChange: func(aID int64, status, errMsg string) {
-				s.onProcessStatusChange(context.Background(), aID, status, errMsg)
-			},
-			OnMetrics: func(aID int64, wordCount, chunkCount int) {
-				s.onProcessMetrics(context.Background(), aID, wordCount, chunkCount)
-			},
-			Finalize: s.finalizeArticleVectors,
-		}
-		if err := s.processor.Submit(task); err != nil {
+		article.ProcessingVersion++
+		if err := s.submitArticleProcessing(&article, nil); err != nil {
 			slog.Warn("重试提交处理任务失败", "article_id", article.ID, "error", err)
-			_ = s.repo.UpdateArticleProcessStatus(ctx, article.ID, "failed", err.Error())
 		}
 	}
 }
 
-// onProcessMetrics 更新文档指标（字数/分块数），失败时记录日志但不阻塞流程。
-func (s *KnowledgeService) onProcessMetrics(ctx context.Context, aID int64, wordCount, chunkCount int) {
-	if err := s.repo.UpdateArticleMetrics(ctx, aID, wordCount, chunkCount); err != nil {
-		slog.Warn("更新文档指标失败", "article_id", aID, "error", err)
-	}
-}
-
-// finalizeArticleVectors 在单一 GORM 事务内原子提交向量写入 + process_status='completed'。
-// 替换 processor 的无事务提交路径，关闭"索引已写但状态未提交"的不一致窗口。
-// txManager 未注入时退化为独立提交路径（向量与状态分开提交，仅 benchmark 等无事务场景）。
-func (s *KnowledgeService) finalizeArticleVectors(ctx context.Context, articleID int64, chunks []adapter.VectorChunk) error {
-	if s.txManager == nil {
-		// 兜底：无事务管理器时独立提交向量（与无事务路径行为一致）。
-		return s.store.ReplaceVectors(ctx, articleID, chunks)
-	}
-	return s.txManager.Transaction(ctx, func(tx *gorm.DB) error {
-		if err := s.store.ReplaceVectorsWithTx(ctx, tx, articleID, chunks); err != nil {
+// finalizeArticleVectors 锁住当前任务后，在同一事务提交向量、计数和处理终态。
+func (s *KnowledgeService) finalizeArticleVectors(ctx context.Context, article *model.KnowledgeArticle, wordCount int, chunks []adapter.VectorChunk) error {
+	applied, err := s.repo.WithIndexJob(ctx, article, activeProcessingStates, func(tx *gorm.DB, current *model.KnowledgeArticle) error {
+		if err := s.store.ReplaceVectorsWithTx(ctx, tx, current.ID, chunks); err != nil {
 			return err
 		}
-		// tx 绑定 repo（同 ticket service 模式），与向量写入同一事务提交。
-		txRepo := NewKnowledgeRepo(tx)
-		return txRepo.CompleteArticleProcessing(ctx, articleID)
+		return NewKnowledgeRepo(tx).CompleteArticleProcessing(ctx, current.ID, wordCount, len(chunks))
 	})
+	if err != nil {
+		return err
+	}
+	if !applied {
+		return errors.New("索引任务版本已变更")
+	}
+	return nil
 }
 
-// isProcessActive 判断文章是否处于异步处理中的中间态（禁止重复发布）。
-func isProcessActive(processStatus string) bool {
-	switch processStatus {
-	case "pending", "parsing", "chunking", "embedding", "indexing", "processing":
-		return true
+// finishPublishedFile 在同一任务仍然已发布且已完成时，整理正文路径。
+func (s *KnowledgeService) finishPublishedFile(ctx context.Context, article *model.KnowledgeArticle) {
+	if article.Status != model.ArticleStatusPublished {
+		return
 	}
-	return false
+	draftFile := articleFile(article.KBID, article.ID, false)
+	publishedFile := articleFile(article.KBID, article.ID, true)
+	copied := false
+	applied, err := s.repo.WithIndexJob(ctx, article, []string{"completed"}, func(tx *gorm.DB, current *model.KnowledgeArticle) error {
+		if current.MinioPath != minioBucket+"/"+draftFile {
+			return nil
+		}
+		if err := s.copyArticleFile(ctx, minioBucket, draftFile, publishedFile); err != nil {
+			return err
+		}
+		copied = true
+		return NewKnowledgeRepo(tx).UpdateArticleMinioPath(ctx, current.ID, minioBucket+"/"+publishedFile)
+	})
+	if err != nil {
+		slog.Warn("更新发布正文路径失败", "article_id", article.ID, "error", err)
+	} else if applied && copied {
+		s.cleanupSupersededArticleFile(article.ID, draftFile, publishedFile)
+	}
+	if applied && s.onKBChanged != nil {
+		s.onKBChanged(article.KBID)
+	}
+}
+
+func isProcessActive(processStatus string) bool {
+	return slices.Contains(activeProcessingStates, processStatus)
 }
 
 // resolveUserNames 批量解析用户名（去重后一次查询，避免 N+1）。
@@ -1361,96 +1467,74 @@ func mapArticleToProcessStatus(article *model.KnowledgeArticle) string {
 }
 
 // cleanupArticleFiles 异步清理文章的 .md 文件（草稿与已发布两态各一份，幂等）。
-// 图片在全局 image/ 目录、跨文章共享，不在此清理（孤儿清理为独立任务）。
+// 图片在全局 image/ 目录、跨文章共享，不在此清理（定时任务仅核查引用）。
 func (s *KnowledgeService) cleanupArticleFiles(article *model.KnowledgeArticle) {
 	if s.storage == nil {
 		return
 	}
 	bg := context.Background()
-	deleteArticleFile(bg, s.storage, articleFileDir(article.KBID, false), articleFileName(slugify(article.Title)))
-	deleteArticleFile(bg, s.storage, articleFileDir(article.KBID, true), articleFileName(slugify(article.Title)))
+	if key := revisionFile(article); key != "" {
+		dir, filename := pathutil.SplitFileKey(key)
+		deleteArticleFile(bg, s.storage, dir, filename)
+	}
+	for _, published := range []bool{false, true} {
+		dir, filename := pathutil.SplitFileKey(articleFile(article.KBID, article.ID, published))
+		deleteArticleFile(bg, s.storage, dir, filename)
+	}
 }
 
-// uploadArticleFileSync 同步上传文章 md 文件——文件优先写，确保返回前文件已落盘（文件即真相）。
-func (s *KnowledgeService) uploadArticleFileSync(bucket, fileKey, content string, images map[string][]byte) error {
+// uploadArticleFileSync 同步写入正文，避免响应后的旧版本覆盖后续编辑或发布。
+func (s *KnowledgeService) uploadArticleFileSync(ctx context.Context, bucket, fileKey, content string, images map[string][]byte) error {
 	if s.storage == nil {
 		return nil
 	}
-	bg := context.Background()
 	dir, filename := pathutil.SplitFileKey(fileKey)
-	if err := s.storage.UploadFile(bg, bucket, dir, filename, strings.NewReader(content), int64(len(content)), "text/markdown"); err != nil {
+	if err := s.storage.UploadFile(ctx, bucket, dir, filename, strings.NewReader(content), int64(len(content)), "text/markdown"); err != nil {
 		return fmt.Errorf("同步上传文章失败: %w", err)
 	}
 	for name, data := range images {
-		if err := s.storage.UploadFile(bg, bucket, imageDir, name, bytes.NewReader(data), int64(len(data)), imageContentType(name)); err != nil {
+		if err := s.storage.UploadFile(ctx, bucket, imageDir, name, bytes.NewReader(data), int64(len(data)), imageContentType(name)); err != nil {
 			slog.Warn("同步上传图片失败", "bucket", bucket, "name", name, "error", err)
 		}
 	}
 	return nil
 }
 
-// uploadArticleFilesAsync 异步上传文章 md 文件（非关键路径用，如更新时的图片上传）。
-func (s *KnowledgeService) uploadArticleFilesAsync(bucket, fileKey, content string, images map[string][]byte) {
+// copyArticleFile 为路径切换准备正文，源文件保留到数据库提交之后。
+func (s *KnowledgeService) copyArticleFile(ctx context.Context, bucket, srcKey, dstKey string) error {
 	if s.storage == nil {
-		return
-	}
-	go func() {
-		bg := context.Background()
-		// fileKey 形如 kb-{kbID}/{draft|published}/{slug}.md，拆出 dir 与 filename
-		dir, filename := pathutil.SplitFileKey(fileKey)
-		if err := s.storage.UploadFile(bg, bucket, dir, filename, strings.NewReader(content), int64(len(content)), "text/markdown"); err != nil {
-			slog.Warn("异步上传文章失败", "bucket", bucket, "fileKey", fileKey, "error", err)
-		}
-		for name, data := range images {
-			if err := s.storage.UploadFile(bg, bucket, imageDir, name, bytes.NewReader(data), int64(len(data)), imageContentType(name)); err != nil {
-				slog.Warn("异步上传图片失败", "bucket", bucket, "name", name, "error", err)
-			}
-		}
-	}()
-}
-
-// GetImageURL 返回全局图片目录下指定图片的访问 URL（本地路径或 MinIO 预签名 URL）。
-// 图片与文章解耦，无需 articleId。
-func (s *KnowledgeService) GetImageURL(ctx context.Context, filename string) (string, error) {
-	if s.storage == nil {
-		return "", errcode.AppError{Code: errcode.ErrUnknown, Message: "存储服务未初始化"}
-	}
-	return s.storage.GetFileURL(ctx, minioBucket, imageDir, filename)
-}
-
-// moveArticleFile 在同桶内将单个 .md 文件从 srcKey 移动到 dstKey（下载→上传→删除源）。
-// 发布/停用切换状态时调用；同步执行，失败返回 error，调用方据此决定是否更新 MinioPath。
-// 图片在全局 image/ 目录，不随发布移动。
-func (s *KnowledgeService) moveArticleFile(bucket, srcKey, dstKey string) error {
-	if s.storage == nil || bucket == "" || srcKey == "" || dstKey == "" {
 		return nil
 	}
-	if srcKey == dstKey {
-		return nil
-	}
-	bg := context.Background()
 	srcDir, srcName := pathutil.SplitFileKey(srcKey)
-	reader, err := s.storage.DownloadFile(bg, bucket, srcDir, srcName)
+	reader, err := s.storage.DownloadFile(ctx, bucket, srcDir, srcName)
 	if err != nil {
-		slog.Warn("moveArticleFile 下载失败", "bucket", bucket, "src", srcKey, "error", err)
-		return err
+		return fmt.Errorf("下载源正文 %s 失败: %w", srcKey, err)
 	}
 	data, rErr := io.ReadAll(reader)
 	reader.Close()
 	if rErr != nil {
-		slog.Warn("moveArticleFile 读取失败", "src", srcKey, "error", rErr)
-		return rErr
+		return fmt.Errorf("读取源正文 %s 失败: %w", srcKey, rErr)
 	}
 	dstDir, dstName := pathutil.SplitFileKey(dstKey)
-	if err := s.storage.UploadFile(bg, bucket, dstDir, dstName, bytes.NewReader(data), int64(len(data)), "text/markdown"); err != nil {
-		slog.Warn("moveArticleFile 上传失败", "dst", dstKey, "error", err)
-		return err
-	}
-	if err := s.storage.DeleteFile(bg, bucket, srcDir, srcName); err != nil {
-		slog.Warn("moveArticleFile 删除源失败", "src", srcKey, "error", err)
-		return err
+	if err := s.storage.UploadFile(ctx, bucket, dstDir, dstName, bytes.NewReader(data), int64(len(data)), "text/markdown"); err != nil {
+		return fmt.Errorf("复制正文至 %s 失败: %w", dstKey, err)
 	}
 	return nil
+}
+
+// cleanupSupersededArticleFile 确认新路径仍在使用后清理旧文件，防止与下一次切换交错。
+func (s *KnowledgeService) cleanupSupersededArticleFile(articleID int64, oldKey, newKey string) {
+	if s.storage == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dir, filename := pathutil.SplitFileKey(oldKey)
+	if err := s.repo.WithArticleFilePath(ctx, articleID, minioBucket+"/"+newKey, func() error {
+		return s.storage.DeleteFile(ctx, minioBucket, dir, filename)
+	}); err != nil {
+		slog.Warn("清理已切换的文章正文失败", "article_id", articleID, "key", oldKey, "error", err)
+	}
 }
 
 // deleteArticleFile 删除单个文章 .md 文件（幂等，文件不存在不报错）。
@@ -1483,52 +1567,7 @@ func imageContentType(name string) string {
 	}
 }
 
-// RebuildBM25ForKB 从 DB 加载 KB 下所有已发布文章的分块和标签，重建 BM25 索引。
-func RebuildBM25ForKB(repo *KnowledgeRepo, store adapter.VectorStore, bm25 *rag.BM25Retriever, kbID int64) {
-	ctx := context.Background()
-
-	// 查询该 KB 下所有已发布文章
-	articles, _, err := repo.ListArticles(ctx, kbID, int(model.ArticleStatusPublished), 0, "", "", 1, 10000)
-	if err != nil {
-		slog.Warn("BM25 索引重建：查询文章列表失败", "kb_id", kbID, "error", err)
-		return
-	}
-
-	var docs []rag.BM25Document
-	for _, a := range articles {
-		chunks, err := store.GetChunksByArticle(ctx, a.ID)
-		if err != nil {
-			slog.Warn("BM25 索引重建：查询分块失败", "article_id", a.ID, "error", err)
-			continue
-		}
-
-		// 解析标签 JSONB → []string
-		var tagList []string
-		if len(a.Tags) > 0 {
-			_ = json.Unmarshal(a.Tags, &tagList)
-		}
-
-		for _, c := range chunks {
-			docs = append(docs, rag.BM25Document{
-				ChunkID:     c.ID,
-				ArticleID:   a.ID,
-				KBID:        kbID,
-				Content:     c.Content,
-				ChunkIndex:  c.ChunkIndex,
-				Tags:        tagList,
-				Title:       a.Title,
-				Source:      model.ArticleSourceTypeText(a.SourceType),
-				ArticleType: a.ArticleType,
-			})
-		}
-	}
-
-	if len(docs) == 0 {
-		// 无已发布文章 → 清空索引
-		bm25.BuildIndex(kbID, nil)
-		return
-	}
-
-	bm25.BuildIndex(kbID, docs)
-	slog.Info("BM25 索引重建完成", "kb_id", kbID, "docs", len(docs))
+func (s *KnowledgeService) CheckLibrary(ctx context.Context, id int64) error {
+	_, err := s.repo.FindKBByID(ctx, id)
+	return err
 }

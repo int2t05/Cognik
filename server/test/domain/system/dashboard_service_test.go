@@ -14,9 +14,8 @@ import (
 	"time"
 
 	"cognik/internal/domain/system/dashboard"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/shared/dto/request"
+	"cognik/test/shared/dbutil"
 
 	"gorm.io/gorm"
 )
@@ -27,52 +26,10 @@ import (
 
 var dashboardDB *gorm.DB
 
-func init() {
-	cfg := config.DatabaseConfig{
-		Host: "localhost", Port: 5432, User: "cognik", Password: "cognik_dev",
-		DBName: "cognik_test", SSLMode: "disable",
-	}
-	db, err := database.Init(cfg)
-	if err != nil {
-		panic(err)
-	}
-	dashboardDB = db
-}
-
 func setupDashboardTest(t *testing.T) *dashboard.DashboardService {
 	t.Helper()
+	dashboardDB = dbutil.Open(t)
 
-	// 创建需要的表
-	dashboardDB.Exec(`CREATE TABLE IF NOT EXISTS tickets (
-		id BIGSERIAL PRIMARY KEY, ticket_no VARCHAR(32) NOT NULL UNIQUE,
-		user_id BIGINT NOT NULL, title VARCHAR(255) NOT NULL, description TEXT NOT NULL,
-		tags JSONB, contact_phone VARCHAR(11) NOT NULL, contact_email VARCHAR(128),
-		status SMALLINT NOT NULL DEFAULT 1, supplement_count SMALLINT NOT NULL DEFAULT 0,
-		chat_context JSONB, source SMALLINT NOT NULL DEFAULT 1, deadline_at TIMESTAMPTZ,
-		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-	)`)
-	dashboardDB.Exec(`CREATE TABLE IF NOT EXISTS chat_sessions (
-		id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, kb_id BIGINT NOT NULL,
-		question TEXT NOT NULL, answer TEXT, sources JSONB,
-		confidence DOUBLE PRECISION DEFAULT 0, feedback SMALLINT DEFAULT 0,
-		duration_ms INT DEFAULT 0, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-	)`)
-	dashboardDB.Exec(`CREATE TABLE IF NOT EXISTS knowledge_bases (
-		id BIGSERIAL PRIMARY KEY, name VARCHAR(128) NOT NULL, description TEXT,
-		embedding_model VARCHAR(128) NOT NULL DEFAULT '', vector_dimension INT NOT NULL DEFAULT 0,
-		created_by BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-	)`)
-	dashboardDB.Exec(`CREATE TABLE IF NOT EXISTS knowledge_articles (
-		id BIGSERIAL PRIMARY KEY, kb_id BIGINT NOT NULL,
-		title VARCHAR(255) NOT NULL, content TEXT NOT NULL, category VARCHAR(64),
-		tags JSONB, status SMALLINT NOT NULL DEFAULT 1,
-		created_by BIGINT NOT NULL, reviewed_by BIGINT, published_by BIGINT,
-		review_comment TEXT, rag_document_location VARCHAR(512),
-		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-	)`)
-
-	// 清理旧数据
 	dashboardDB.Exec("DELETE FROM knowledge_articles")
 	dashboardDB.Exec("DELETE FROM knowledge_bases")
 	dashboardDB.Exec("DELETE FROM chat_sessions")
@@ -114,8 +71,8 @@ func seedDashboardData(t *testing.T) {
 	}
 	for _, tk := range tickets {
 		dashboardDB.Exec(
-			`INSERT INTO tickets (ticket_no, user_id, title, description, urgency, contact_phone, status, created_at, updated_at)
-			 VALUES ($1, 1, 'test', 'desc', 1, '13800000000', $2, $3, $3)`,
+			`INSERT INTO tickets (ticket_no, user_id, title, description, contact_phone, status, created_at, updated_at)
+			 VALUES ($1, 1, 'test', 'desc', '13800000000', $2, $3, $3)`,
 			tk.no, tk.status, tk.date,
 		)
 	}
@@ -169,7 +126,7 @@ func seedDashboardData(t *testing.T) {
 // 测试数据：
 //   - 今天申告 6 条（待处理=2, 处理中=3, 已解决=1）
 //   - 所有申告 11 条（待处理=3, 处理中=4, 已解决=2, 已关闭=2）
-//   - 今天问答 3 条，平均置信度 (0.9+0.7+0.5)/3 ≈ 0.7
+//   - 今天历史问答 3 条，未产生当前检索样本
 //   - 知识条目总数 3 条
 func TestDashboardService_GetStats(t *testing.T) {
 	svc := setupDashboardTest(t)
@@ -205,9 +162,8 @@ func TestDashboardService_GetStats(t *testing.T) {
 		t.Errorf("TodayChats: 期望 >=3, got %d", resp.TodayChats)
 	}
 
-	// 验证今天平均置信度 ((0.9+0.7+0.5)/3 = 0.7)
-	if resp.AvgConfidence < 0.69 || resp.AvgConfidence > 0.71 {
-		t.Errorf("AvgConfidence: 期望 ~0.7, got %f", resp.AvgConfidence)
+	if resp.AvgConfidence != nil {
+		t.Error("历史回答置信度不应混入当前检索置信度")
 	}
 
 	// 验证知识条目数（3 条）
@@ -237,8 +193,8 @@ func TestDashboardService_GetStats_Empty(t *testing.T) {
 	if resp.TodayChats < 0 {
 		t.Errorf("TodayChats 不应为负: %d", resp.TodayChats)
 	}
-	if resp.AvgConfidence != 0 {
-		t.Errorf("AvgConfidence: 期望 0, got %f", resp.AvgConfidence)
+	if resp.AvgConfidence != nil {
+		t.Error("缺少检索样本应返回 nil")
 	}
 	if resp.KnowledgeCount < 0 {
 		t.Errorf("KnowledgeCount: 期望 0, got %d", resp.KnowledgeCount)
@@ -264,38 +220,26 @@ func TestDashboardService_GetStats_CancelsRemainingQueriesOnError(t *testing.T) 
 var errDashboardRepoInjected = errors.New("dashboard repo injected error")
 
 type cancelAwareDashboardRepo struct {
-	err            chan error
 	cancelObserved chan struct{}
 }
 
 func newCancelAwareDashboardRepo() *cancelAwareDashboardRepo {
 	return &cancelAwareDashboardRepo{
-		err:            make(chan error, 1),
-		cancelObserved: make(chan struct{}),
-	}
-}
-
-func (r *cancelAwareDashboardRepo) failOnceOrWait(ctx context.Context) error {
-	select {
-	case r.err <- errDashboardRepoInjected:
-		return errDashboardRepoInjected
-	default:
-		return r.waitForCancel(ctx)
+		cancelObserved: make(chan struct{}, 1),
 	}
 }
 
 func (r *cancelAwareDashboardRepo) waitForCancel(ctx context.Context) error {
 	<-ctx.Done()
 	select {
-	case <-r.cancelObserved:
+	case r.cancelObserved <- struct{}{}:
 	default:
-		close(r.cancelObserved)
 	}
 	return ctx.Err()
 }
 
-func (r *cancelAwareDashboardRepo) CountTodayTickets(ctx context.Context) (int64, error) {
-	return 0, r.failOnceOrWait(ctx)
+func (r *cancelAwareDashboardRepo) CountTodayTickets(context.Context) (int64, error) {
+	return 0, errDashboardRepoInjected
 }
 
 func (r *cancelAwareDashboardRepo) CountByStatus(ctx context.Context, _ int16) (int64, error) {
@@ -306,16 +250,16 @@ func (r *cancelAwareDashboardRepo) CountTodayChats(ctx context.Context) (int64, 
 	return 0, r.waitForCancel(ctx)
 }
 
-func (r *cancelAwareDashboardRepo) AvgTodayConfidence(ctx context.Context) (float64, error) {
-	return 0, r.waitForCancel(ctx)
+func (r *cancelAwareDashboardRepo) AvgTodayConfidence(ctx context.Context) (*float64, error) {
+	return nil, r.waitForCancel(ctx)
 }
 
 func (r *cancelAwareDashboardRepo) CountKnowledgeArticles(ctx context.Context) (int64, error) {
 	return 0, r.waitForCancel(ctx)
 }
 
-func (r *cancelAwareDashboardRepo) CountFeedbackByType(ctx context.Context, feedbackType int16) (int64, error) {
-	return 0, r.waitForCancel(ctx)
+func (r *cancelAwareDashboardRepo) CountFeedback(ctx context.Context) (int64, int64, error) {
+	return 0, 0, r.waitForCancel(ctx)
 }
 
 func (r *cancelAwareDashboardRepo) GetTicketTrends(context.Context, string, string, string) ([]dashboard.TrendPoint, error) {

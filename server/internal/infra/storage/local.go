@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 )
@@ -38,29 +39,43 @@ func (c *LocalStorageClient) UploadFile(ctx context.Context, bucket, dir, filena
 		return fmt.Errorf("创建目录失败 %s: %w", filepath.Dir(path), err)
 	}
 
-	f, err := os.Create(path)
+	// 同目录暂存，完整写入后替换正文，避免失败时截断原文件。
+	f, err := os.CreateTemp(filepath.Dir(path), ".upload-*")
 	if err != nil {
 		return fmt.Errorf("创建文件失败 %s: %w", path, err)
 	}
-	defer f.Close()
-
-	if _, err := io.Copy(f, reader); err != nil {
-		return fmt.Errorf("写入文件失败 %s: %w", path, err)
+	defer os.Remove(f.Name())
+	_, copyErr := io.Copy(f, reader)
+	closeErr := f.Close()
+	if copyErr != nil {
+		return fmt.Errorf("写入文件失败 %s: %w", path, copyErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("关闭暂存文件失败 %s: %w", path, closeErr)
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return fmt.Errorf("替换文件失败 %s: %w", path, err)
 	}
 	return nil
 }
 
 // DownloadFile 下载单文件（本地直接打开，调用方负责关闭）。
-func (c *LocalStorageClient) DownloadFile(ctx context.Context, bucket, dir, filename string) (io.ReadCloser, error) {
+func (c *LocalStorageClient) DownloadFile(ctx context.Context, bucket, dir, filename string) (*File, error) {
 	path := filepath.Join(c.baseDir, bucket, dir, filename)
 	f, err := os.Open(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("文件不存在 [%s/%s/%s]", bucket, dir, filename)
-		}
 		return nil, fmt.Errorf("打开文件失败 %s: %w", path, err)
 	}
-	return f, nil
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("读取文件状态失败 %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fs.ErrNotExist
+	}
+	return &File{ReadSeekCloser: f, ModifiedAt: info.ModTime()}, nil
 }
 
 // DeleteFile 删除单文件（幂等，文件不存在不报错）。
@@ -70,9 +85,4 @@ func (c *LocalStorageClient) DeleteFile(ctx context.Context, bucket, dir, filena
 		return fmt.Errorf("删除文件失败 %s: %w", path, err)
 	}
 	return nil
-}
-
-// GetFileURL 返回本地文件路径。
-func (c *LocalStorageClient) GetFileURL(ctx context.Context, bucket, dir, filename string) (string, error) {
-	return filepath.Join(c.baseDir, bucket, dir, filename), nil
 }

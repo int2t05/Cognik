@@ -4,6 +4,7 @@
 package rag
 
 import (
+	"slices"
 	"sort"
 )
 
@@ -19,7 +20,7 @@ func SetRRFK(k int) {
 }
 
 // HybridFuse 使用 RRF 融合向量检索和 BM25 检索结果。
-// 融合时保留 RawCosineScore 与 Bm25NormScore，供调试与可观测（置信度由 KBStore.Search 基于 rerank 或 RRF 归一化计算）。
+// 双路排序由名次决定，单路保留原排序。
 func HybridFuse(vectorResults, bm25Results []RetrievalResult, topK int) []RetrievalResult {
 	if len(vectorResults) == 0 && len(bm25Results) == 0 {
 		return nil
@@ -45,7 +46,6 @@ func HybridFuse(vectorResults, bm25Results []RetrievalResult, topK int) []Retrie
 		return result
 	}
 
-	// 向量路径贡献：保留 RawCosineScore
 	type fusedEntry struct {
 		score  float64
 		result RetrievalResult
@@ -59,22 +59,19 @@ func HybridFuse(vectorResults, bm25Results []RetrievalResult, topK int) []Retrie
 		} else {
 			fused[r.ChunkID] = &fusedEntry{
 				score:  rrfScore,
-				result: r, // 保留向量结果的 RawCosineScore
+				result: r,
 			}
 		}
 	}
 
-	// BM25 路径贡献：保留 Bm25NormScore，与已存在的向量结果合并
 	for rank, r := range bm25Results {
 		rrfScore := 1.0 / (float64(rrfK) + float64(rank+1))
 		if entry, exists := fused[r.ChunkID]; exists {
 			entry.score += rrfScore
-			// chunk 在两路都命中：合并 BM25 归一化分到向量结果上
-			entry.result.Bm25NormScore = r.Bm25NormScore
 		} else {
 			fused[r.ChunkID] = &fusedEntry{
 				score:  rrfScore,
-				result: r, // BM25-only chunk：RawCosineScore=0, Bm25NormScore 已有值
+				result: r,
 			}
 		}
 	}
@@ -88,6 +85,9 @@ func HybridFuse(vectorResults, bm25Results []RetrievalResult, topK int) []Retrie
 	}
 
 	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Score == sorted[j].Score {
+			return sorted[i].ChunkID < sorted[j].ChunkID
+		}
 		return sorted[i].Score > sorted[j].Score
 	})
 
@@ -95,4 +95,16 @@ func HybridFuse(vectorResults, bm25Results []RetrievalResult, topK int) []Retrie
 		sorted = sorted[:topK]
 	}
 	return sorted
+}
+
+// HybridFuseDistinct 在限制候选数前去除相同正文，保留融合排序中的首个来源。
+func HybridFuseDistinct(vectorResults, bm25Results []RetrievalResult, topK int) []RetrievalResult {
+	fused := HybridFuse(vectorResults, bm25Results, len(vectorResults)+len(bm25Results))
+	seen := make(map[string]bool, len(fused))
+	fused = slices.DeleteFunc(fused, func(item RetrievalResult) bool {
+		duplicate := seen[item.Content]
+		seen[item.Content] = true
+		return duplicate
+	})
+	return fused[:min(topK, len(fused))]
 }

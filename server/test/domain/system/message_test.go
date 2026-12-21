@@ -11,10 +11,9 @@ import (
 	"testing"
 
 	"cognik/internal/domain/system/message"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/infra/middleware"
 	"cognik/internal/shared/model"
+	"cognik/test/shared/dbutil"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -22,20 +21,7 @@ import (
 
 func setupMessageHandler(t *testing.T) (*gin.Engine, *gorm.DB) {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
-
-	dbCfg := config.DatabaseConfig{
-		Host: "localhost", Port: 5432, User: "cognik", Password: "cognik_dev",
-		DBName: "cognik_test", SSLMode: "disable",
-	}
-	db, err := database.Init(dbCfg)
-	if err != nil {
-		t.Fatalf("初始化数据库失败: %v", err)
-	}
-
-	if err := database.AutoMigrate(db, 1536); err != nil {
-		t.Fatalf("AutoMigrate 失败: %v", err)
-	}
+	db := dbutil.Open(t)
 
 	// 确保表存在
 	db.Exec(`CREATE TABLE IF NOT EXISTS messages (

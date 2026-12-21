@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -34,10 +35,10 @@ func (c *ExaClient) Name() string { return "exa" }
 
 // exaRequest Exa 搜索请求体。
 type exaRequest struct {
-	Query       string          `json:"query"`
-	Type        string          `json:"type"`        // auto | instant | fast | deep
-	NumResults  int             `json:"numResults"`
-	Contents    exaContents     `json:"contents"`
+	Query      string      `json:"query"`
+	Type       string      `json:"type"` // auto | instant | fast | deep
+	NumResults int         `json:"numResults"`
+	Contents   exaContents `json:"contents"`
 }
 
 type exaContents struct {
@@ -87,7 +88,7 @@ func (c *ExaClient) Search(ctx context.Context, query string, maxResults int) ([
 	var results []WebSearchResult
 	for _, r := range exaResp.Results {
 		results = append(results, WebSearchResult{
-			Title: r.Title, URL: r.URL, Engine: "exa",
+			Title: r.Title, URL: r.URL, Engine: "exa", Locator: strings.Join(r.Highlights, "\n"),
 		})
 	}
 	return results, nil

@@ -7,14 +7,12 @@ package system_test
 
 import (
 	"context"
-	"strconv"
 	"testing"
 	"time"
 
 	"cognik/internal/domain/system/audit"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/shared/model"
+	"cognik/test/shared/dbutil"
 
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
@@ -27,25 +25,7 @@ import (
 // getTestDB 从环境变量读取 DB 配置，缺省用默认值（避免 init panic 锁死整个测试包）。
 func getTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-
-	port, _ := strconv.Atoi(envOrDefault("TEST_DB_PORT", "5432"))
-
-	cfg := config.DatabaseConfig{
-		Host:     envOrDefault("TEST_DB_HOST", "localhost"),
-		Port:     port,
-		User:     envOrDefault("TEST_DB_USER", "cognik"),
-		Password: envOrDefault("TEST_DB_PASSWORD", "cognik_dev"),
-		DBName:   envOrDefault("TEST_DB_NAME", "cognik_test"),
-		SSLMode:  envOrDefault("TEST_DB_SSLMODE", "disable"),
-	}
-	db, err := database.Init(cfg)
-	if err != nil {
-		t.Fatalf("连接测试数据库失败: %v", err)
-	}
-
-	if err := database.AutoMigrate(db, 1536); err != nil {
-		t.Fatalf("AutoMigrate 失败: %v", err)
-	}
+	db := dbutil.Open(t)
 	return db
 }
 
@@ -271,13 +251,13 @@ func TestAuditRepo_List_ByKeyword(t *testing.T) {
 	repo, _ := setupAuditRepoTest(t)
 	seedAuditLogs(t, repo)
 
-	// keyword=user 匹配 action 含 "user"(user.create/user.update)
+	// keyword=user 匹配 action 含 "user"(user.create/user.update/user.freeze)
 	logs, total, err := repo.List(context.Background(), audit.AuditFilter{Keyword: "user", Page: 1, PageSize: 10})
 	if err != nil {
 		t.Fatalf("期望无错误, got %v", err)
 	}
-	if total != 2 {
-		t.Errorf("keyword=user 期望 2 条, got %d", total)
+	if total != 3 {
+		t.Errorf("keyword=user 期望 3 条, got %d", total)
 	}
 	_ = logs
 

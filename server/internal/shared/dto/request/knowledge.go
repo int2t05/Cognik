@@ -3,14 +3,17 @@ package request
 
 // CreateKBRequest 创建知识库请求。
 type CreateKBRequest struct {
+	OrganizationID  *int64 `json:"organization_id" binding:"omitempty,gt=0"`
 	Name            string `json:"name" binding:"required"`
 	Description     string `json:"description"`
+	TextOnly        bool   `json:"text_only"`
 	EmbeddingModel  string `json:"embedding_model"`
 	VectorDimension int    `json:"vector_dimension"`
 }
 
 // UpdateKBRequest 更新知识库请求。
 type UpdateKBRequest struct {
+	TextOnly        *bool  `json:"text_only"`
 	Name            string `json:"name" binding:"required"`
 	Description     string `json:"description"`
 	EmbeddingModel  string `json:"embedding_model"`

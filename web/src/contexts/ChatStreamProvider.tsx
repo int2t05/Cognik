@@ -3,13 +3,13 @@
 //
 // 核心模式：
 //   - SSE 事件累积到 ref buffer（不触发 React）
-//   - rAF 帧回调 + minCommitMs 节流批量 flush（50ms 一次，非每 token）
+//   - rAF 帧回调批量刷新文本事件
 //   - parts 数组模型
-//   - 断线重连：GET ?since=N 续传
+//   - 断线重连：获取指定回复快照，再接收快照之后的事件
 import { createContext, useContext, useRef, useState, useCallback, type ReactNode } from 'react';
 import { streamUrl, resumeUrl, cancelGeneration } from '@/lib/api/chat';
-import { reduceStreamEvent, createSessionStream, parseThreadMessage } from '@/lib/reducer';
-import type { SessionStream, SSEEvent, ChatMessage } from '@/lib/types';
+import { reduceStreamEvent, createSessionStream } from '@/lib/reducer';
+import type { SessionStream, SSEEvent, ChatMessage, Feedback } from '@/lib/types';
 
 interface QueuedMessage {
   id: string;
@@ -22,8 +22,9 @@ interface Store {
   getQueueCount(id: number): number;
   removeQueueItem(id: number, index: number): string | undefined;
   setMessages(id: number, msgs: ChatMessage[]): void;
+  setMessageFeedback(threadId: number, messageId: number, feedback: Feedback): void;
   send(threadId: number, question: string, token: string, onError?: (m: string) => void): Promise<number | null>;
-  resume(id: number, since: number, token: string): void;
+  resume(id: number, messageId: number, token: string): void;
   cancel(id: number): Promise<void>;
   setToken: (t: string | null) => void;
 }
@@ -34,17 +35,15 @@ export function ChatStreamProvider({ children }: { children: ReactNode }) {
   const streamsRef = useRef<Record<number, SessionStream>>({});
   const [, forceRender] = useState(0);
   const tokenRef = useRef<string | null>(null);
-  const controllersRef = useRef<Record<number, AbortController>>({});
+  const controllersRef = useRef<Partial<Record<number, AbortController>>>({});
+  const nextLocalMessage = useRef(0);
 
   // 用户输入队列（type-ahead：streaming 时用户可继续输入，排队等待）
   const queueRef = useRef<Record<number, string[]>>({});
-  // 正在发送的标志（避免队列重入）
-  const sendingRef = useRef<Record<number, boolean>>({});
 
   // 流式缓冲（rAF 节流）：事件累积到 ref，帧回调批量 flush
   const buffersRef = useRef<Record<number, SSEEvent[]>>({});
   const rafRefs = useRef<Record<number, number | null>>({});
-  const lastFlushRef = useRef<Record<number, number>>({});
 
   const patch = useCallback((id: number, fn: (s: SessionStream) => SessionStream) => {
     const cur = streamsRef.current[id] ?? createSessionStream();
@@ -81,6 +80,13 @@ export function ChatStreamProvider({ children }: { children: ReactNode }) {
     }));
   }, [patch]);
 
+  const setMessageFeedback = useCallback((threadId: number, messageId: number, feedback: Feedback) => {
+    patch(threadId, (stream) => ({
+      ...stream,
+      messages: stream.messages.map((msg) => msg.messageId === messageId ? { ...msg, feedback } : msg),
+    }));
+  }, [patch]);
+
   const setToken = useCallback((t: string | null) => { tokenRef.current = t; }, []);
 
   // rAF flush：批量处理缓冲的文本事件（reasoning/token），一帧 ~16ms 节流平滑流式。
@@ -96,7 +102,6 @@ export function ChatStreamProvider({ children }: { children: ReactNode }) {
     // rAF 一帧后 flush（~16ms 节流，平滑流式，不攒批）。
     rafRefs.current[id] = requestAnimationFrame(() => {
       rafRefs.current[id] = null;
-      lastFlushRef.current[id] = Date.now();
       flushBuffer(id);
     });
   }, [flushBuffer]);
@@ -109,12 +114,11 @@ export function ChatStreamProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // SSE 消费（fetch + ReadableStream + TextDecoder）
-  const consume = useCallback(async (id: number, resp: Response, onError?: (m: string) => void) => {
+  const consume = useCallback(async (id: number, resp: Response, signal: AbortSignal, onError?: (m: string) => void) => {
+    signal.throwIfAborted();
     if (!resp.ok || !resp.body) {
       onError?.(`HTTP ${resp.status}`);
       patch(id, (s) => ({ ...s, status: 'error' }));
-      sendingRef.current[id] = false;
-      processQueue(id);
       return;
     }
     patch(id, (s) => ({ ...s, status: 'streaming' }));
@@ -124,6 +128,7 @@ export function ChatStreamProvider({ children }: { children: ReactNode }) {
 
     for (;;) {
       const { done, value } = await reader.read();
+      signal.throwIfAborted();
       if (done) break;
       buf += dec.decode(value, { stream: true });
       const lines = buf.split('\n');
@@ -135,7 +140,7 @@ export function ChatStreamProvider({ children }: { children: ReactNode }) {
         try { evt = JSON.parse(clean.slice(6)); } catch { continue; }
         // 结构性事件（工具调用/结果/完成/错误）立即 flush，不节流——卡片即时出现，避免攒批后突然冒出。
         // 文本事件（reasoning/token）走 rAF 节流 buffer，平滑流式。
-        const isStructural = evt.type === 'tool_call' || evt.type === 'tool_result' || evt.type === 'done' || evt.type === 'error';
+        const isStructural = evt.type === 'snapshot' || evt.type === 'tool_call' || evt.type === 'tool_result' || evt.type === 'done' || evt.type === 'error';
         if (isStructural) {
           // 先 flush 已缓冲的文本事件，保证顺序（文本在卡片前渲染）
           flushBuffer(id);
@@ -162,41 +167,23 @@ export function ChatStreamProvider({ children }: { children: ReactNode }) {
       }
       return s;
     });
-    // 队列处理：当前消息完成后，自动发送队列下一条
-    sendingRef.current[id] = false;
-    processQueue(id);
   }, [patch, scheduleFlush, cancelRAF, flushBuffer]);
 
-  // 队列处理：取出下一条消息发送
-  const processQueue = useCallback((id: number) => {
-    const queue = queueRef.current[id];
-    if (!queue || queue.length === 0) return;
-    if (sendingRef.current[id]) return; // 正在发送，等待
-    const next = queue.shift()!;
-    forceRender((n) => n + 1); // 更新队列计数 UI
-    // 用 setTimeout 确保 state 更新后再发送
-    setTimeout(() => {
-      doSend(id, next, tokenRef.current || '');
-    }, 0);
-  }, []);
-
-  // 实际发送（内部函数，不检查队列）
-  const doSend = useCallback(async (threadId: number, question: string, authToken: string, onError?: (m: string) => void) => {
+  // 发送当前问题。调用者持有本线程的控制器直到整个队列处理完。
+  const doSend = useCallback(async (threadId: number, question: string, authToken: string, ctrl: AbortController, onError?: (m: string) => void) => {
     // 添加用户消息 + assistant 占位
+    const localId = `${Date.now()}-${++nextLocalMessage.current}`;
     patch(threadId, (s) => ({
       ...s,
       lastSeq: -1,
       status: 'streaming',
       messages: [
         ...s.messages,
-        { id: `u-${Date.now()}`, role: 'user', parts: [{ type: 'text', content: question }], status: 'done' },
-        { id: `a-${Date.now()}`, role: 'assistant', parts: [], status: 'streaming' },
+        { id: `u-${localId}`, role: 'user', parts: [{ type: 'text', content: question }], status: 'done' },
+        { id: `a-${localId}`, role: 'assistant', parts: [], status: 'streaming' },
       ],
     }));
 
-    sendingRef.current[threadId] = true;
-    const ctrl = new AbortController();
-    controllersRef.current[threadId] = ctrl;
     try {
       const resp = await fetch(streamUrl(threadId), {
         method: 'POST',
@@ -204,39 +191,63 @@ export function ChatStreamProvider({ children }: { children: ReactNode }) {
         body: JSON.stringify({ question }),
         signal: ctrl.signal,
       });
-      await consume(threadId, resp, onError);
+      await consume(threadId, resp, ctrl.signal, onError);
     } catch (err: unknown) {
-      if (err instanceof Error && err.name !== 'AbortError') {
+      if (!ctrl.signal.aborted && err instanceof Error) {
         onError?.(err.message);
         patch(threadId, (s) => ({ ...s, status: 'error' }));
       }
-      sendingRef.current[threadId] = false;
+      return false;
     }
-    return threadId;
+    return true;
   }, [patch, consume]);
+
+  const drainQueue = useCallback(async (id: number, token: string, ctrl: AbortController) => {
+    const queue = queueRef.current[id];
+    if (!queue) return;
+    while (!ctrl.signal.aborted && queue.length > 0) {
+      const question = queue.shift()!;
+      forceRender((n) => n + 1);
+      if (!await doSend(id, question, tokenRef.current ?? token, ctrl)) return;
+    }
+  }, [doSend]);
 
   const send = useCallback(async (threadId: number, question: string, token: string, onError?: (m: string) => void) => {
     const authToken = token || tokenRef.current;
     if (!threadId) { onError?.(''); return null; }
 
     // 若正在 streaming → 入队列（type-ahead）
-    if (sendingRef.current[threadId]) {
+    if (controllersRef.current[threadId]) {
       if (!queueRef.current[threadId]) queueRef.current[threadId] = [];
       queueRef.current[threadId].push(question);
       forceRender((n) => n + 1); // 更新队列计数 UI
       return threadId;
     }
 
-    return doSend(threadId, question, authToken || '', onError);
-  }, [doSend]);
-
-  const resume = useCallback(async (id: number, since: number, token: string) => {
-    const authToken = token || tokenRef.current;
+    const ctrl = new AbortController();
+    controllersRef.current[threadId] = ctrl;
     try {
-      const resp = await fetch(resumeUrl(id, since), {
+      if (await doSend(threadId, question, authToken || '', ctrl, onError)) {
+        await drainQueue(threadId, authToken || '', ctrl);
+      }
+    } finally {
+      if (controllersRef.current[threadId] === ctrl) delete controllersRef.current[threadId];
+    }
+    return threadId;
+  }, [doSend, drainQueue]);
+
+  const resume = useCallback(async (id: number, messageId: number, token: string) => {
+    if (controllersRef.current[id]) return;
+    const authToken = token || tokenRef.current;
+    const ctrl = new AbortController();
+    controllersRef.current[id] = ctrl;
+    try {
+      const resp = await fetch(resumeUrl(id, messageId), {
         method: 'GET',
         headers: { Authorization: `Bearer ${authToken}` },
+        signal: ctrl.signal,
       });
+      ctrl.signal.throwIfAborted();
       if (resp.status === 404) {
         // 无进行中的生成（服务器重启或已过期）→ 标记中断消息为 error
         patch(id, (s) => {
@@ -249,19 +260,26 @@ export function ChatStreamProvider({ children }: { children: ReactNode }) {
         });
         return;
       }
-      await consume(id, resp);
-    } catch { /* 静默 */ }
-  }, [consume, patch]);
+      await consume(id, resp, ctrl.signal);
+      await drainQueue(id, authToken || '', ctrl);
+    } catch {
+      if (!ctrl.signal.aborted) {
+        patch(id, (s) => ({ ...s, status: 'error' }));
+      }
+    } finally {
+      if (controllersRef.current[id] === ctrl) delete controllersRef.current[id];
+    }
+  }, [consume, drainQueue, patch]);
 
   const cancel = useCallback(async (id: number) => {
     controllersRef.current[id]?.abort();
+    const ctrl = new AbortController();
+    controllersRef.current[id] = ctrl;
     cancelRAF(id);
     flushBuffer(id);
     // 清空队列
     queueRef.current[id] = [];
-    sendingRef.current[id] = false;
     forceRender((n) => n + 1);
-    await cancelGeneration(id).catch(() => {});
     // 保留部分回答，标记 cancelled — 更新消息级 + part 级状态
     patch(id, (s) => {
       const messages = [...s.messages];
@@ -281,9 +299,15 @@ export function ChatStreamProvider({ children }: { children: ReactNode }) {
       }
       return { ...s, status: 'idle', messages };
     });
-  }, [cancelRAF, flushBuffer, patch]);
+    try {
+      await cancelGeneration(id).catch(() => {});
+      await drainQueue(id, tokenRef.current || '', ctrl);
+    } finally {
+      if (controllersRef.current[id] === ctrl) delete controllersRef.current[id];
+    }
+  }, [cancelRAF, drainQueue, flushBuffer, patch]);
 
-  const store: Store = { getStream, getQueue, getQueueCount, removeQueueItem, setMessages, send, resume, cancel, setToken };
+  const store: Store = { getStream, getQueue, getQueueCount, removeQueueItem, setMessages, setMessageFeedback, send, resume, cancel, setToken };
 
   return <Ctx.Provider value={store}>{children}</Ctx.Provider>;
 }

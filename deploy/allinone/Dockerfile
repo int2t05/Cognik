@@ -2,12 +2,12 @@
 # 合并：PostgreSQL+pgvector、MinIO、Go 后端、Next.js 前端
 #
 # 构建（从项目根目录执行）：
-#   cd server && python models/rerank/download.py   # 下载重排序模型（仅需一次）
+#   (cd server && python models/rerank/download.py)  # 下载重排序模型（仅需一次）
 #   docker build -f deploy/allinone/Dockerfile -t cognik-allinone .
 #
 # 运行：
 #   docker run -d --name cognik \
-#     -p 3000:3000 -e JWT_SECRET=xxx \
+#     -p 3000:3000 -e COGNIK_JWT_SECRET \
 #     -v cognik-data:/data \
 #     cognik-allinone
 #
@@ -41,6 +41,7 @@ RUN npm run build
 # ===================================================================
 # 阶段 3：运行时
 # ===================================================================
+FROM docker.io/minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e AS minio-bin
 FROM pgvector/pgvector:pg18
 
 # 系统依赖（含 Node.js 22 用于运行 Next.js standalone）
@@ -59,9 +60,8 @@ RUN pip3 install --upgrade pip --break-system-packages \
        torch --index-url https://download.pytorch.org/whl/cpu --break-system-packages \
     && pip3 install --no-cache-dir sentence-transformers --break-system-packages
 
-# MinIO 二进制
-RUN curl -fsSL https://dl.min.io/server/minio/release/linux-amd64/minio \
-    -o /usr/local/bin/minio && chmod +x /usr/local/bin/minio
+# 从固定的 MinIO 镜像复制可执行文件。
+COPY --from=minio-bin /usr/bin/minio /usr/local/bin/minio
 
 # 目录结构
 RUN mkdir -p /app/web /app/migrations /app/models/rerank \
@@ -91,13 +91,14 @@ COPY --from=web-builder /app/public/ /app/web/public/
 # ---- 配置与脚本 ----
 COPY deploy/allinone/supervisord.conf /etc/supervisor/supervisord.conf
 COPY deploy/allinone/entrypoint.sh /app/entrypoint.sh
-RUN chmod +x /app/entrypoint.sh
+RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
 
 # ---- 运行时 ----
 ENV TZ=Asia/Shanghai
 ENV PGDATA=/data/postgresql/pgdata
-ENV COGNIK_DATABASE_HOST=localhost
-ENV COGNIK_DATABASE_PASSWORD=cognik_dev
+ENV COGNIK_DATA_ROOT=/data/cognik
+ENV COGNIK_DATABASE_HOST=127.0.0.1
+ENV COGNIK_SERVER_MODE=release
 ENV COGNIK_MINIO_ENDPOINT=localhost:9000
 ENV COGNIK_RERANK_PYTHON_PATH=python3
 ENV COGNIK_RERANK_SCRIPT_PATH=/app/rerank_server.py

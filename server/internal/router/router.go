@@ -8,7 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"cognik/internal/domain/chat/session"
-		"cognik/internal/domain/knowledge"
+	"cognik/internal/domain/knowledge"
 	"cognik/internal/domain/system/audit"
 	sysconfig "cognik/internal/domain/system/config"
 	"cognik/internal/domain/system/dashboard"
@@ -17,7 +17,6 @@ import (
 	"cognik/internal/domain/user/account"
 	"cognik/internal/domain/user/auth"
 	"cognik/internal/domain/user/role"
-	"cognik/internal/infra/cache"
 	"cognik/internal/infra/config"
 	"cognik/internal/infra/middleware"
 	"cognik/internal/shared/pkg/errcode"
@@ -40,7 +39,7 @@ type Handlers struct {
 
 // Setup 初始化 Gin 引擎并注册所有路由。
 // dbPing 用于 /readyz 健康检查探测 DB 连通性，nil 时跳过。
-func Setup(cfg *config.AppConfig, userCache *cache.UserStatusCache, h *Handlers, dbPing func() error) *gin.Engine {
+func Setup(cfg *config.AppConfig, access middleware.AccessReader, h *Handlers, dbPing func() error) *gin.Engine {
 	gin.SetMode(cfg.Server.Mode)
 
 	// 生产模式下，nil Handler 应立即失败而非返回运行时 501
@@ -97,22 +96,22 @@ func Setup(cfg *config.AppConfig, userCache *cache.UserStatusCache, h *Handlers,
 	registerPublicRoutes(public, h)
 
 	authRequired := r.Group("/api/v1/auth/me")
-	authRequired.Use(middleware.JWTAuth(userCache, cfg.JWT.Secret))
+	authRequired.Use(middleware.JWTAuth(access, cfg.JWT.Secret))
 	registerAuthRequiredRoutes(authRequired, h)
 
 	portal := r.Group("/api/v1/portal")
-	portal.Use(middleware.JWTAuth(userCache, cfg.JWT.Secret))
+	portal.Use(middleware.JWTAuth(access, cfg.JWT.Secret))
 	registerPortalRoutes(portal, h)
 
 	admin := r.Group("/api/v1/admin")
-	admin.Use(middleware.JWTAuth(userCache, cfg.JWT.Secret))
+	admin.Use(middleware.JWTAuth(access, cfg.JWT.Secret))
 	registerAdminRoutes(admin, h)
 
 	// 上传配置（仅需 JWT 认证，供前端前置校验文件类型与大小）
 	if h != nil && h.Knowledge != nil {
-		r.GET("/api/v1/config/upload", middleware.JWTAuth(userCache, cfg.JWT.Secret), h.Knowledge.GetUploadConfig)
+		r.GET("/api/v1/config/upload", middleware.JWTAuth(access, cfg.JWT.Secret), h.Knowledge.GetUploadConfig)
 	} else {
-		r.GET("/api/v1/config/upload", middleware.JWTAuth(userCache, cfg.JWT.Secret), placeholder())
+		r.GET("/api/v1/config/upload", middleware.JWTAuth(access, cfg.JWT.Secret), placeholder())
 	}
 
 	return r
@@ -159,19 +158,20 @@ func registerPublicRoutes(rg *gin.RouterGroup, h *Handlers) {
 	if h != nil && h.Auth != nil {
 		rg.POST("/login", h.Auth.Login)
 		rg.POST("/refresh", h.Auth.Refresh)
+		// 登出用刷新令牌证明会话归属，访问令牌过期后仍可退出。
+		rg.POST("/me/logout", h.Auth.Logout)
 	} else {
 		rg.POST("/login", placeholder())
 		rg.POST("/refresh", placeholder())
+		rg.POST("/me/logout", placeholder())
 	}
 }
 
 func registerAuthRequiredRoutes(rg *gin.RouterGroup, h *Handlers) {
 	if h != nil && h.Auth != nil {
 		rg.POST("/change-password", h.Auth.ChangePassword)
-		rg.POST("/logout", h.Auth.Logout)
 	} else {
 		rg.POST("/change-password", placeholder())
-		rg.POST("/logout", placeholder())
 	}
 }
 

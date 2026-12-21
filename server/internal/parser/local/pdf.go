@@ -12,11 +12,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"sort"
+
 	"strings"
 
 	"github.com/ledongthuc/pdf"
 	"github.com/pdfcpu/pdfcpu/pkg/api"
+	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 )
 
 // ParsePDF 解析 PDF 文件：逐页提取文本 + pdfcpu 提取嵌入图片。
@@ -29,7 +30,12 @@ func ParsePDF(reader io.Reader) (*ParseResult, error) {
 		return nil, fmt.Errorf("PDF 超过大小上限 %dMB", maxDocumentSize/(1024*1024))
 	}
 
-	text, err := extractPDFText(b)
+	return ParsePDFAt(bytes.NewReader(b), int64(len(b)))
+}
+
+// ParsePDFAt 从随机访问源提取文字和图片。
+func ParsePDFAt(reader io.ReaderAt, size int64) (*ParseResult, error) {
+	text, err := extractPDFText(reader, size)
 	if err != nil {
 		return nil, err
 	}
@@ -37,7 +43,7 @@ func ParsePDF(reader io.Reader) (*ParseResult, error) {
 	result := &ParseResult{Markdown: text}
 
 	// 图片提取（失败不阻塞文本，降级为仅文本）
-	imgEntries := extractPDFImages(b)
+	imgEntries := extractPDFImages(io.NewSectionReader(reader, 0, size))
 	if len(imgEntries) > 0 {
 		images := make(map[string][]byte, len(imgEntries))
 		var refs strings.Builder
@@ -58,8 +64,8 @@ func ParsePDF(reader io.Reader) (*ParseResult, error) {
 //
 // 使用 bytes.NewReader 而非 strings.NewReader(string(b))，
 // 避免非 UTF-8 二进制字节在 Go string 往返中损坏。
-func extractPDFText(b []byte) (string, error) {
-	pdfReader, err := pdf.NewReader(bytes.NewReader(b), int64(len(b)))
+func extractPDFText(reader io.ReaderAt, size int64) (string, error) {
+	pdfReader, err := pdf.NewReader(reader, size)
 	if err != nil {
 		return "", fmt.Errorf("打开 PDF 失败: %w", err)
 	}
@@ -97,48 +103,35 @@ func extractPDFText(b []byte) (string, error) {
 //
 // 返回有序的图片列表，命名 img{N}.{ext}（N 从 1）。
 // 提取失败时返回 nil，仅记录 warning，不阻塞文本提取。
-func extractPDFImages(b []byte) []imageEntry {
-	// pdfcpu ExtractImagesRaw：selectedPages=nil 表示全部页，conf=nil 使用默认配置
-	pageImages, err := api.ExtractImagesRaw(bytes.NewReader(b), nil, nil)
-	if err != nil {
-		// pdfcpu 在 skip 模式下可能返回部分结果 + UnsupportedResourceError
-		if len(pageImages) == 0 {
-			slog.Warn("PDF 图片提取失败，跳过图片", "error", err)
-			return nil
-		}
-		slog.Warn("PDF 图片提取部分失败，使用已提取的图片", "error", err)
-	}
-
+func extractPDFImages(reader io.ReadSeeker) []imageEntry {
+	// 按页、对象编号依次处理，避免同时保留所有页的图片。
 	var entries []imageEntry
-	imgNum := 0
-	for _, pageMap := range pageImages {
-		// 按 objNr 排序保证命名稳定
-		objNrs := make([]int, 0, len(pageMap))
-		for objNr := range pageMap {
-			objNrs = append(objNrs, objNr)
-		}
-		sort.Ints(objNrs)
-
-		for _, objNr := range objNrs {
-			img := pageMap[objNr]
-			if img.Reader == nil {
-				continue
-			}
-			data, err := io.ReadAll(img.Reader)
-			if err != nil || len(data) == 0 {
-				slog.Warn("读取 PDF 图片字节失败", "obj_nr", objNr, "error", err)
-				continue
-			}
-			imgNum++
-			ext := pdfImageExt(img.FileType)
-			entries = append(entries, imageEntry{
-				name: fmt.Sprintf("img%d.%s", imgNum, ext),
-				data: data,
-			})
-		}
+	remaining := int64(maxDocumentSize)
+	err := api.ExtractImages(reader, nil, func(img model.Image, _ bool, _ int) error {
+		return appendPDFImage(&entries, &remaining, img)
+	}, nil)
+	if err != nil {
+		slog.Warn("PDF 图片提取未完成，保留已提取图片", "error", err)
 	}
-
 	return entries
+}
+
+func appendPDFImage(entries *[]imageEntry, remaining *int64, img model.Image) error {
+
+	if img.Reader == nil {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(img.Reader, *remaining+1))
+	*remaining -= int64(len(data))
+	if *remaining < 0 {
+		return fmt.Errorf("PDF 图片总量超过 %dMB", maxDocumentSize/(1024*1024))
+	}
+	if err != nil || len(data) == 0 {
+		slog.Warn("读取 PDF 图片字节失败", "obj_nr", img.ObjNr, "error", err)
+		return nil
+	}
+	*entries = append(*entries, imageEntry{name: fmt.Sprintf("img%d.%s", len(*entries)+1, pdfImageExt(img.FileType)), data: data})
+	return nil
 }
 
 // pdfImageExt 将 pdfcpu 的 FileType 归一化为文件扩展名。

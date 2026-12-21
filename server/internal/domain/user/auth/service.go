@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"sort"
-	"sync"
 	"time"
 
 	"cognik/internal/domain/user/account"
@@ -18,7 +17,9 @@ import (
 	"cognik/internal/shared/pkg/hash"
 	"cognik/internal/shared/pkg/jwt"
 
+	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // AppError 是 errcode.AppError 的类型别名。
@@ -26,144 +27,188 @@ type AppError = errcode.AppError
 
 // AuthService 认证业务逻辑。
 type AuthService struct {
-	userRepo       *account.UserRepo
-	menuRepo       *role.MenuRepo
-	db             *gorm.DB
-	jwtCfg         config.JWTConfig
-	rateLimiter    *loginRateLimiter
-	tokenBlacklist map[string]time.Time
-	blMu           sync.Mutex
-	stopCh         chan struct{}
+	userRepo    *account.UserRepo
+	menuRepo    *role.MenuRepo
+	db          *gorm.DB
+	jwtCfg      config.JWTConfig
+	stopCleanup context.CancelFunc
+	cleanupDone chan struct{}
 }
 
 // NewAuthService 创建 AuthService 实例。
 func NewAuthService(userRepo *account.UserRepo, menuRepo *role.MenuRepo, db *gorm.DB, jwtCfg config.JWTConfig) *AuthService {
+	cleanupCtx, stopCleanup := context.WithCancel(context.Background())
 	s := &AuthService{
-		userRepo:       userRepo,
-		menuRepo:       menuRepo,
-		db:             db,
-		jwtCfg:         jwtCfg,
-		rateLimiter:    newLoginRateLimiter(),
-		tokenBlacklist: make(map[string]time.Time),
-		stopCh:         make(chan struct{}),
+		userRepo:    userRepo,
+		menuRepo:    menuRepo,
+		db:          db,
+		jwtCfg:      jwtCfg,
+		stopCleanup: stopCleanup,
+		cleanupDone: make(chan struct{}),
 	}
-	go s.blacklistCleanupLoop()
+	go s.cleanupExpiredAuthRecords(cleanupCtx)
 	return s
 }
 
 // Shutdown 优雅关闭 AuthService。
 func (s *AuthService) Shutdown() {
-	close(s.stopCh)
+	s.stopCleanup()
+	<-s.cleanupDone
 }
 
-// blacklistCleanupLoop 定期清理过期黑名单条目。
-func (s *AuthService) blacklistCleanupLoop() {
+// cleanupExpiredAuthRecords 定期回收会话和登录失败窗口。请求路径独立检查有效期。
+func (s *AuthService) cleanupExpiredAuthRecords(ctx context.Context) {
+	defer close(s.cleanupDone)
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-s.stopCh:
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.blMu.Lock()
-			now := time.Now()
-			for token, exp := range s.tokenBlacklist {
-				if now.After(exp) {
-					delete(s.tokenBlacklist, token)
+			cleanupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			for _, record := range []any{&model.AuthSession{}, &model.AuthLoginFailure{}} {
+				if err := s.db.WithContext(cleanupCtx).Where("expires_at <= now()").Delete(record).Error; err != nil && ctx.Err() == nil {
+					slog.Error("清理过期认证记录失败", "error", err)
 				}
 			}
-			s.blMu.Unlock()
+			cancel()
 		}
 	}
 }
 
 // Login 用户登录。
 func (s *AuthService) Login(ctx context.Context, username, password string) (*respDto.LoginResponse, error) {
-	if err := s.rateLimiter.allowLogin(username); err != nil {
-		slog.Warn("登录被限流拒绝", "username", username)
+	key := loginKey(username)
+	var result *respDto.LoginResponse
+	var credentialsRejected bool
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := admitLogin(tx, key); err != nil {
+			return err
+		}
+		var err error
+		result, err = s.loginAccount(ctx, tx, username, password)
+		if errors.Is(err, errInvalidCredentials) {
+			credentialsRejected = true
+			return recordLoginFailure(tx, key)
+		}
+		if err != nil {
+			return err
+		}
+		return clearLoginFailures(tx, key)
+	})
+	if err != nil {
 		return nil, err
 	}
+	if credentialsRejected {
+		return nil, AppError{Code: errcode.ErrParam, Message: errInvalidCredentials.Error()}
+	}
+	slog.Info("登录成功", "user_id", result.User.ID)
+	return result, nil
+}
 
-	user, err := s.userRepo.GetByUsername(ctx, username)
+var errInvalidCredentials = errors.New("用户名或密码错误")
+
+// loginAccount 校验凭据并写入会话，事务由登录入口统一管理。
+func (s *AuthService) loginAccount(ctx context.Context, tx *gorm.DB, username, password string) (*respDto.LoginResponse, error) {
+	users := account.NewUserRepo(tx)
+	user, err := users.GetByUsername(ctx, username)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			s.rateLimiter.recordFail(username)
 			slog.Warn("登录失败：用户不存在", "username", username)
-			return nil, AppError{Code: 10003, Message: "用户名或密码错误"}
+			return nil, errInvalidCredentials
 		}
 		return nil, AppError{Code: errcode.ErrUnknown, Message: "查询用户失败: " + err.Error()}
 	}
 
 	if !hash.CheckPassword(user.PasswordHash, password) {
-		s.rateLimiter.recordFail(username)
 		slog.Warn("登录失败：密码错误", "username", username)
-		return nil, AppError{Code: 10003, Message: "用户名或密码错误"}
+		return nil, errInvalidCredentials
 	}
 
-	if user.Status == 2 {
+	if user.Status != model.StatusActive {
 		slog.Warn("登录被拒：账号已冻结", "username", username, "user_id", user.ID)
 		return nil, AppError{Code: 10002, Message: "账号已被冻结"}
 	}
 
-	s.rateLimiter.recordSuccess(username)
-	slog.Info("登录成功", "user_id", user.ID, "username", username)
-
-	if user.FirstLogin {
-		_ = s.db.WithContext(ctx).Model(&model.User{}).Where("id = ?", user.ID).Update("first_login", false).Error
-		user.FirstLogin = false
+	sessionID, err := uuid.NewRandom()
+	if err != nil {
+		return nil, err
 	}
-
-	return s.buildLoginResponse(ctx, user)
+	session := model.AuthSession{
+		ID: sessionID.String(), UserID: user.ID,
+		ExpiresAt: time.Now().Add(s.jwtCfg.RefreshExpire).Truncate(time.Second),
+	}
+	refreshToken, err := jwt.GenerateRefreshToken(user.ID, session.ID, s.jwtCfg.Secret, session.ExpiresAt)
+	if err != nil {
+		return nil, err
+	}
+	user.FirstLogin = false
+	result, err := s.buildLoginResponse(ctx, users, role.NewMenuRepo(tx), user, session.ID, refreshToken)
+	if err != nil {
+		return nil, err
+	}
+	// 锁定账号并重新校验密码，避免并发改密后用旧密码建立会话。
+	var current model.User
+	err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&current, user.ID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, AppError{Code: errcode.ErrParam, Message: errInvalidCredentials.Error()}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if current.Status != model.StatusActive {
+		return nil, AppError{Code: errcode.ErrForbidden, Message: "账号不可用"}
+	}
+	if current.PasswordHash != user.PasswordHash {
+		return nil, AppError{Code: errcode.ErrParam, Message: errInvalidCredentials.Error()}
+	}
+	if current.FirstLogin {
+		if err := tx.Model(&current).Update("first_login", false).Error; err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Create(&session).Error; err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
-// Logout 使当前 refresh token 失效。
+// Logout 撤销刷新令牌所属的会话，重复调用仍成功。
 func (s *AuthService) Logout(ctx context.Context, refreshToken string) error {
 	claims, err := jwt.ParseToken(refreshToken, s.jwtCfg.Secret)
-	if err != nil {
-		slog.Info("Logout：token 已无效，跳过黑名单", "error", err)
+	if err != nil || claims.TokenType != "refresh" {
 		return nil
 	}
-
-	s.blMu.Lock()
-	s.tokenBlacklist[refreshToken] = claims.ExpiresAt.Time
-	s.blMu.Unlock()
-
-	slog.Info("用户已退出登录，refresh token 已失效", "user_id", claims.UserID)
+	if err := s.db.WithContext(ctx).Where("id = ? AND user_id = ?", claims.SessionID, claims.UserID).
+		Delete(&model.AuthSession{}).Error; err != nil {
+		return err
+	}
+	slog.Info("用户已退出登录", "user_id", claims.UserID)
 	return nil
 }
 
-// RefreshToken 刷新令牌。
+// RefreshToken 更新访问令牌，刷新令牌与会话共用固定有效期。
 func (s *AuthService) RefreshToken(ctx context.Context, refreshToken string) (*respDto.LoginResponse, error) {
-	s.blMu.Lock()
-	if _, blacklisted := s.tokenBlacklist[refreshToken]; blacklisted {
-		s.blMu.Unlock()
-		slog.Warn("刷新令牌已被登出失效")
-		return nil, AppError{Code: 10001, Message: "刷新令牌已失效，请重新登录"}
-	}
-	s.blMu.Unlock()
-
 	claims, err := jwt.ParseToken(refreshToken, s.jwtCfg.Secret)
-	if err != nil {
-		slog.Warn("刷新令牌无效", "error", err)
+	if err != nil || claims.TokenType != "refresh" {
 		return nil, AppError{Code: 10001, Message: "刷新令牌无效或已过期"}
 	}
-	if claims.TokenType != "refresh" {
-		slog.Warn("令牌类型错误：用 access token 刷新", "user_id", claims.UserID)
-		return nil, AppError{Code: 10001, Message: "令牌类型错误，请使用刷新令牌"}
-	}
 
-	user, err := s.userRepo.GetByID(ctx, claims.UserID)
+	var user model.User
+	err = s.db.WithContext(ctx).
+		Joins("JOIN auth_sessions ON auth_sessions.user_id = users.id AND auth_sessions.id = ? AND auth_sessions.expires_at > now()", claims.SessionID).
+		First(&user, claims.UserID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, AppError{Code: 10001, Message: "登录会话已失效，请重新登录"}
+	}
 	if err != nil {
-		return nil, AppError{Code: 10001, Message: "用户不存在"}
+		return nil, err
 	}
-
-	if user.Status == 2 {
-		slog.Warn("刷新令牌被拒：账号已冻结", "user_id", user.ID, "username", user.Username)
-		return nil, AppError{Code: 10002, Message: "账号已被冻结"}
+	if user.Status != model.StatusActive {
+		return nil, AppError{Code: 10002, Message: "账号不可用"}
 	}
-
-	slog.Info("令牌刷新成功", "user_id", user.ID)
-	return s.buildLoginResponse(ctx, user)
+	return s.buildLoginResponse(ctx, s.userRepo, s.menuRepo, &user, claims.SessionID, refreshToken)
 }
 
 // ChangePassword 修改密码。
@@ -192,11 +237,26 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID int64, oldPwd, 
 		return AppError{Code: errcode.ErrUnknown, Message: "密码哈希失败: " + err.Error()}
 	}
 
-	if err := s.db.WithContext(ctx).Model(&model.User{}).Where("id = ?", userID).Updates(map[string]interface{}{
-		"password_hash": newHash,
-		"first_login":   false,
-	}).Error; err != nil {
-		return AppError{Code: errcode.ErrUnknown, Message: "更新密码失败: " + err.Error()}
+	// 密码更新和全部会话撤销一起提交，并发改密时校验旧哈希。
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var current model.User
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&current, userID).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return AppError{Code: 10001, Message: "账号信息已变更，请重新登录"}
+		}
+		if err != nil {
+			return err
+		}
+		if current.Status != model.StatusActive || current.PasswordHash != user.PasswordHash {
+			return AppError{Code: 10001, Message: "账号信息已变更，请重新登录"}
+		}
+		if err := tx.Model(&current).Updates(map[string]any{"password_hash": newHash, "first_login": false}).Error; err != nil {
+			return err
+		}
+		return tx.Where("user_id = ?", userID).Delete(&model.AuthSession{}).Error
+	})
+	if err != nil {
+		return err
 	}
 
 	slog.Info("密码修改成功", "user_id", userID)
@@ -204,8 +264,8 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID int64, oldPwd, 
 }
 
 // buildLoginResponse 组装登录响应（含角色、权限、菜单树、双令牌）。
-func (s *AuthService) buildLoginResponse(ctx context.Context, user *model.User) (*respDto.LoginResponse, error) {
-	roles, err := s.userRepo.GetUserRoles(ctx, user.ID)
+func (s *AuthService) buildLoginResponse(ctx context.Context, users *account.UserRepo, menus *role.MenuRepo, user *model.User, sessionID, refreshToken string) (*respDto.LoginResponse, error) {
+	roles, err := users.GetUserRoles(ctx, user.ID)
 	if err != nil {
 		return nil, AppError{Code: errcode.ErrUnknown, Message: "查询用户角色失败: " + err.Error()}
 	}
@@ -215,7 +275,7 @@ func (s *AuthService) buildLoginResponse(ctx context.Context, user *model.User) 
 		roleNames = append(roleNames, role.Name)
 	}
 
-	permissions, err := s.userRepo.GetUserPermissions(ctx, user.ID)
+	permissions, err := users.GetUserPermissions(ctx, user.ID)
 	if err != nil {
 		return nil, AppError{Code: errcode.ErrUnknown, Message: "查询用户权限失败: " + err.Error()}
 	}
@@ -223,25 +283,17 @@ func (s *AuthService) buildLoginResponse(ctx context.Context, user *model.User) 
 		permissions = []string{}
 	}
 
-	menuTree, err := s.buildMenuTree(ctx, roles)
+	menuTree, err := buildMenuTree(ctx, menus, roles)
 	if err != nil {
 		return nil, AppError{Code: errcode.ErrUnknown, Message: "查询用户菜单失败: " + err.Error()}
 	}
 
 	accessToken, err := jwt.GenerateAccessToken(
 		user.ID, user.Username, roleNames, permissions,
-		s.jwtCfg.Secret, s.jwtCfg.AccessExpire,
+		sessionID, s.jwtCfg.Secret, s.jwtCfg.AccessExpire,
 	)
 	if err != nil {
 		return nil, AppError{Code: errcode.ErrUnknown, Message: "生成 access_token 失败: " + err.Error()}
-	}
-
-	refreshToken, err := jwt.GenerateRefreshToken(
-		user.ID, user.Username, roleNames, permissions,
-		s.jwtCfg.Secret, s.jwtCfg.RefreshExpire,
-	)
-	if err != nil {
-		return nil, AppError{Code: errcode.ErrUnknown, Message: "生成 refresh_token 失败: " + err.Error()}
 	}
 
 	return &respDto.LoginResponse{
@@ -262,7 +314,7 @@ func (s *AuthService) buildLoginResponse(ctx context.Context, user *model.User) 
 }
 
 // buildMenuTree 构建用户菜单树（admin 获取全部，非 admin 按角色聚合）。
-func (s *AuthService) buildMenuTree(ctx context.Context, roles []model.Role) ([]respDto.MenuItem, error) {
+func buildMenuTree(ctx context.Context, menuRepo *role.MenuRepo, roles []model.Role) ([]respDto.MenuItem, error) {
 	isAdmin := false
 	for _, role := range roles {
 		if role.Name == model.RoleNameAdmin {
@@ -275,13 +327,13 @@ func (s *AuthService) buildMenuTree(ctx context.Context, roles []model.Role) ([]
 	var err error
 
 	if isAdmin {
-		menus, err = s.menuRepo.ListMenus(ctx)
+		menus, err = menuRepo.ListMenus(ctx)
 	} else {
 		roleIDSlice := make([]int64, len(roles))
 		for i, role := range roles {
 			roleIDSlice[i] = role.ID
 		}
-		allMenus, menuErr := s.menuRepo.BatchGetRoleMenus(ctx, roleIDSlice)
+		allMenus, menuErr := menuRepo.BatchGetRoleMenus(ctx, roleIDSlice)
 		if menuErr != nil {
 			return nil, menuErr
 		}

@@ -59,14 +59,21 @@ type webSearchParams struct {
 	MaxResults int    `json:"max_results,omitempty"`
 }
 
+// CanRetryRead 网页搜索不会修改业务数据，参数由 Call 校验。
+func (t *WebSearchTool) CanRetryRead(string) bool { return true }
+
 // Call 执行网络搜索，返回 title + url 列表。
 func (t *WebSearchTool) Call(ctx context.Context, args string, emit agent.EventSink) (string, error) {
 	var params webSearchParams
 	if err := json.Unmarshal([]byte(args), &params); err != nil {
 		return "", fmt.Errorf("invalid args: %w", err)
 	}
-	if strings.TrimSpace(params.Query) == "" {
+	params.Query = strings.TrimSpace(params.Query)
+	if params.Query == "" {
 		return "", fmt.Errorf("query is required")
+	}
+	if agent.LocalKnowledgeOnly(ctx, params.Query) {
+		return "", fmt.Errorf("本次检索限于可访问的知识库，请勿联网")
 	}
 	maxResults := params.MaxResults
 	if maxResults <= 0 {

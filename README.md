@@ -23,28 +23,30 @@
 
 Most RAG knowledge bases are **read-only** — you upload docs, the AI answers. When the docs are outdated, answers are wrong.
 
-Cognik is different: **the agent writes back**. It searches the web, fetches pages, extracts knowledge, and publishes it straight into the RAG pipeline — automatically. Next round, that knowledge is retrievable. No manual uploads, no stale docs.
+Cognik can search the web, read source pages, and save its findings as a knowledge base draft. A reviewer checks the draft before publishing it for retrieval. When Turbo is enabled, knowledge gaps found during chat are queued, researched, reviewed, and published in the background.
 
-**Self-iterating knowledge loop:**
+**Knowledge workflow**
 
 ```
 ask → retrieve (BM25 + pgvector + RRF + rerank + CRAG)
-    → if gap: web_search → fetch → write back → auto-publish into RAG
-    → next question retrieves the new knowledge
+    → if gap: web search → fetch → draft → human review → publish and index
+    → published knowledge is available to later queries
 ```
 
-Everything runs on your server. PostgreSQL + pgvector + MinIO. No external API calls unless you enable them.
+Everything runs on your server. PostgreSQL + pgvector + MinIO (or local storage). External model, embedding, search and fetch services are only called when configured.
 
 ![cognik.png](https://s3.bmp.ovh/2026/09/06/039tVckl.png)
 
 ## Highlights
 
-- 🔄 **Self-iterating Agent loop** — search → fetch → write → auto-publish into RAG; semantic de-duplication prevents garbage
-- 🔍 **From-scratch RAG engine** — BM25 + pgvector hybrid → RRF fusion → cross-encoder rerank → CRAG sufficiency assessment (no LangChain)
-- 🧠 **Six-stage context compression** — Tool Result Budget → Snip → Microcompact → HeadAndTail → De-dup → Autocompact (circuit-breaker protected)
-- 💾 **Memory system** — session + global memory, per-turn extraction, cross-session AutoDream review
-- 🎫 **Ticket workflow** — uploads and metadata gaps auto-create review tickets for human-in-the-loop
-- 🔐 **Private deployment** — JWT + RBAC, Docker Compose, supports local llama.cpp inference
+- **Research writeback** — the agent saves cited research drafts for human review and publication
+- **From-scratch RAG engine** — BM25 + pgvector hybrid → RRF fusion → cross-encoder rerank → CRAG sufficiency assessment (no LangChain)
+- **Recoverable agent loop** — ReAct loop with SQLite checkpoints, SSE resume, tool audit and idempotent writes
+- **Six-stage context compression** — Tool Result Budget → Snip → Microcompact → HeadAndTail → De-dup → Autocompact (circuit-breaker protected)
+- **Memory system** — session + account memory, per-turn extraction, cross-session AutoDream review
+- **Workspace scopes** — shared, personal and organization knowledge bases, plus optional Obsidian Vault sync
+- **Ticket workflow** — uploads, metadata gaps and Turbo gaps create review tickets for human-in-the-loop
+- **Private deployment** — JWT + RBAC, Docker Compose / All-in-One image, optional local llama.cpp inference
 
 ## Quick start
 
@@ -62,47 +64,81 @@ cd server && go run ./cmd/main.go
 cd web && npm install && npm run dev
 ```
 
-Open http://localhost:3000 — default account: `admin` / `Admin@123`
+Open http://localhost:3000 — default account: `admin` / `Admin@123`. `make dev` starts PostgreSQL, backend and frontend together; see [deploy/README.md](deploy/README.md) for options.
 
 ## Tech stack
 
 | Layer | Technology |
 |-------|-----------|
-| Backend | Go + Gin + GORM |
+| Backend | Go 1.26 + Gin + GORM |
 | Database | PostgreSQL + pgvector (halfvec + HNSW) |
+| Session store | SQLite (`agent.db`) for threads, tool audit and checkpoints |
+| Storage | Local filesystem or MinIO via `StorageClient` |
 | RAG | Self-built Go engine — BM25 (gse) / vector (pgvector) / RRF / cross-encoder rerank / CRAG |
-| LLM | Self-built `agent/llm.ChatModel` (net/http, any OpenAI-compatible API) |
-| Frontend | Next.js + React + TypeScript + shadcn/ui + Tailwind v4 |
-| Deploy | Docker Compose / All-in-One image |
+| Agent | ReAct loop + tools + budget + compression; self-built `agent/llm` OpenAI-compatible client |
+| Frontend | Next.js 16 + React 19 + TypeScript + shadcn/ui + Tailwind v4 + SWR + next-intl |
+| Deploy | Docker Compose / All-in-One image + Prometheus rules |
 
 ## Project structure
 
 ```
 server/
-├── cmd/main.go              # entry
+├── cmd/main.go                 # startup wiring: config → DB → adapters → RAG/Agent → domain → router → workers
 ├── internal/
-│   ├── agent/              # ReAct loop + tools + memory + compression
-│   ├── domain/             # chat / knowledge / ticket / user / system
-│   ├── rag/                # self-built RAG engine (14 files)
-│   ├── parser/             # document parsing (MinerU + local fallback)
-│   └── infra/              # adapter / config / database / storage / middleware
-web/src/
-├── app/                    # Next.js App Router
-├── components/             # shadcn/ui
-└── lib/api/                # API clients
-docs/                       # PRD / TECH / ROADMAP / API / FLOW
-deploy/                     # Docker Compose + All-in-One
+│   ├── domain/                 # business domains (Handler → Service → Repository)
+│   │   ├── chat/session/       # threads, SSE stream, generation lock, memory jobs, recovery
+│   │   ├── knowledge/          # libraries, articles, publish/index, revisions, personal/org spaces, Vault
+│   │   ├── ticket/             # ticket state machine, records, system tickets
+│   │   ├── turbo/              # gap discovery, research, curation, source checks, revisions
+│   │   ├── system/             # audit / config+turbo / dashboard / message
+│   │   └── user/               # auth / account / role
+│   ├── agent/                  # ReAct loop, context, compressor, budget, checkpoint, subagent, memory extraction
+│   │   ├── llm/                # self-built ChatModel (net/http, OpenAI-compatible)
+│   │   ├── store/              # SQLite: threads, messages, tool audit, checkpoints
+│   │   └── tools/              # kb / memory / web_search / web_fetch / file & bash tools
+│   ├── rag/                    # BM25 + phrase boost, chunker, embedder, hybrid, rerank, crag, processor
+│   ├── parser/                 # document parsing: local (PDF/DOCX/XLSX/PPTX/TXT/MD) + MinerU fallback
+│   ├── infra/
+│   │   ├── adapter/            # embedding, pgvector, rerank subprocess, search/fetch chains, page cache
+│   │   ├── storage/            # StorageClient + Local / MinIO
+│   │   ├── config/             # Viper config.yaml + .env / COGNIK_* env, runtime hot reload
+│   │   ├── database/           # PostgreSQL pool, AutoMigrate, extension & trigger migrations
+│   │   ├── middleware/         # JWT / RBAC / CORS / logger / request ID
+│   │   ├── runtime/            # SSE gateway, scheduler, transaction manager
+│   │   └── log/ metrics/       # rotating logs, Prometheus metrics
+│   ├── router/                 # public / auth / portal / admin route registration
+│   └── shared/                 # dto/request|response, model, pkg (jwt/hash/errcode/response/identity/...)
+├── migrations/                 # init.sql / seed_essential.sql / clear_all.sql
+├── benchmark/                  # SciFact benchmark + operational/business recall tests
+├── models/rerank/              # local rerank model + download script
+├── rerank_server.py            # cross-encoder rerank subprocess
+└── test/                       # external test packages (integration/domain/rag/agent/parser/infra/e2e)
+web/
+├── src/app/                    # App Router: login / portal (chat, tickets, messages) / admin (dashboard, knowledge, tickets, users, roles, audit, config)
+├── src/components/             # ui / layout / shared (Markdown, charts) / chat (+ parts) / knowledge
+├── src/contexts/               # ChatStreamProvider (SSE state)
+├── src/hooks/                  # auth, sessions, unread count, batch selection, theme
+├── src/lib/                    # api clients by domain, token/account store, RBAC helpers, types; src/proxy.ts route guard
+├── src/i18n/ + messages/       # next-intl config and zh/en messages
+└── test/                       # Playwright E2E + API tests (unit tests in src/**/__tests__)
+docs/                           # PRD / ROADMAP / TECH / FLOW / API / TODO / CAPACITY + adr/
+deploy/                         # docker-compose.yml / allinone / docker / monitoring / audit SQL
+test/                           # QA manuals (shared with recall benchmark) + manual E2E script
+Makefile                        # local dev, test, build and image commands
 ```
 
 ## Documentation
 
 | Doc | Purpose |
 |------|---------|
-| [ROADMAP.md](docs/ROADMAP.md) | Product & tech roadmap (V1.0 → V2.0) |
-| [PRD.md](docs/PRD.md) | Product requirements |
-| [TECH.md](docs/TECH.md) | Technical architecture & ADR |
-| [API/](docs/API/README.md) | API contracts (5 modules) |
-| [FLOW/](docs/FLOW/README.md) | Business flow diagrams (mermaid) |
+| [PRD.md](docs/PRD.md) | Product scope, scenarios and boundaries |
+| [ROADMAP.md](docs/ROADMAP.md) | Product milestones and trade-offs |
+| [TECH.md](docs/TECH.md) | Architecture, module map, data ownership, permissions, config and observability |
+| [FLOW.md](docs/FLOW.md) | Business flows and data flows (state and sequence diagrams) |
+| [API.md](docs/API.md) | API contract: conventions, user, knowledge, chat, ticket, system |
+| [TODO.md](docs/TODO.md) | Progress, acceptance criteria and remaining work |
+| [CAPACITY.md](docs/CAPACITY.md) | Local measurements, test evidence and verification index |
+| [adr/](docs/adr/README.md) | Detailed design records: knowledge search & update, text retrieval, Obsidian Vault sync |
 
 ## License
 

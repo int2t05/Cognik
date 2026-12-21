@@ -1,25 +1,13 @@
 //go:build integration
 
-// Package integration_test 验证 seed_essential.sql 必要数据的正确性。
-//
-// 测试覆盖必要数据场景：
-//   - 预设角色数据完整性
-//   - 预设用户账号和密码可用性
-//   - 用户-角色关联
-//   - LLM 配置存在性
-//   - 系统配置存在性
-//
-// 运行前需先加载必要数据：
-//
-//	make db-seed
-//	go test -tags=integration -run TestSeedData ./tests/integration/ -v
+// Package integration_test 使用临时测试库核对部署种子数据。
 package integration_test
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/shared/model"
 	"cognik/internal/shared/pkg/hash"
 
@@ -33,12 +21,7 @@ func TestSeedData_Roles(t *testing.T) {
 	db := setupSeedDB(t)
 
 	var roles []model.Role
-	db.Order("id ASC").Find(&roles)
-	// 种子数据检测：通过特定角色名判断是否已加载
-	var seedRole model.Role
-	if db.Where("name = ?", "系统管理员").First(&seedRole).Error != nil {
-		t.Skip("本测试依赖种子数据，请先执行 make db-seed")
-	}
+	require.NoError(t, db.Order("id ASC").Find(&roles).Error)
 
 	require.GreaterOrEqual(t, len(roles), 4, "至少应有 4 个预设角色")
 
@@ -47,9 +30,9 @@ func TestSeedData_Roles(t *testing.T) {
 		roleNames[r.Name] = true
 	}
 	assert.True(t, roleNames["系统管理员"], "应有系统管理员角色")
-	assert.True(t, roleNames["运维人员"], "应有运维人员角色")
+	assert.True(t, roleNames["团队成员"], "应有团队成员角色")
 	assert.True(t, roleNames["知识库管理员"], "应有知识库管理员角色")
-	assert.True(t, roleNames["报障人"], "应有报障人角色")
+	assert.True(t, roleNames["普通成员"], "应有普通成员角色")
 	t.Logf("✅ 角色数据: %d 个角色", len(roles))
 }
 
@@ -58,11 +41,7 @@ func TestSeedData_Users(t *testing.T) {
 	db := setupSeedDB(t)
 
 	var users []model.User
-	db.Order("id ASC").Find(&users)
-	var seedUser model.User
-	if db.Where("username = ?", "admin").First(&seedUser).Error != nil {
-		t.Skip("本测试依赖种子数据，请先执行 make db-seed")
-	}
+	require.NoError(t, db.Order("id ASC").Find(&users).Error)
 
 	require.GreaterOrEqual(t, len(users), 6, "至少应有 6 个预设用户")
 
@@ -86,7 +65,7 @@ func TestSeedData_Users(t *testing.T) {
 
 	// 验证 reporter2 非首次登录
 	var reporter2 model.User
-	db.Where("username = ?", "reporter2").First(&reporter2)
+	require.NoError(t, db.Where("username = ?", "reporter2").First(&reporter2).Error)
 	assert.False(t, reporter2.FirstLogin, "reporter2 不应是首次登录")
 	t.Logf("✅ reporter2 账号: first_login=false")
 }
@@ -96,19 +75,16 @@ func TestSeedData_UserRoles(t *testing.T) {
 	db := setupSeedDB(t)
 
 	var userRoles []model.UserRole
-	db.Find(&userRoles)
-	var count int64
-	db.Table("user_roles").Count(&count)
-	if count == 0 {
-		t.Skip("本测试依赖种子数据，请先执行 make db-seed")
-	}
+	require.NoError(t, db.Find(&userRoles).Error)
 
 	assert.GreaterOrEqual(t, len(userRoles), 6, "至少应有 6 条用户-角色关联")
 	t.Logf("✅ 用户-角色关联: %d 条", len(userRoles))
 
 	// 验证 admin 有关联角色
-	count = 0
-	db.Table("user_roles").Where("user_id = ?", 1).Count(&count)
+	var admin model.User
+	require.NoError(t, db.Where("username = ?", "admin").First(&admin).Error)
+	var count int64
+	require.NoError(t, db.Model(&model.UserRole{}).Where("user_id = ?", admin.ID).Count(&count).Error)
 	assert.Greater(t, count, int64(0), "admin 应有关联角色")
 	t.Logf("✅ admin 用户-角色关联: %d 条", count)
 }
@@ -118,27 +94,20 @@ func TestSeedData_Menus(t *testing.T) {
 	db := setupSeedDB(t)
 
 	var menus []model.Menu
-	db.Order("id ASC").Find(&menus)
-	if len(menus) == 0 {
-		t.Skip("本测试依赖种子数据，请先执行 make db-seed")
-	}
+	require.NoError(t, db.Order("id ASC").Find(&menus).Error)
 
-	assert.GreaterOrEqual(t, len(menus), 8, "至少应有 8 个菜单")
+	assert.GreaterOrEqual(t, len(menus), 7, "至少应有 7 个菜单")
 	t.Logf("✅ 菜单数据: %d 个", len(menus))
 }
 
-// setupSeedDB 连接测试数据库。
+// setupSeedDB 通过正式迁移建立测试表，再执行交付的种子 SQL。
 func setupSeedDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	dbCfg := config.DatabaseConfig{
-		Host:     "localhost",
-		Port:     5432,
-		User:     "cognik",
-		Password: "cognik_dev",
-		DBName:   "cognik",
-		SSLMode:  "disable",
-	}
-	db, err := database.Init(dbCfg)
-	require.NoError(t, err, "初始化数据库失败")
-	return db
+	ts := startAPITestServer(t)
+	t.Cleanup(ts.close)
+	cleanTables(t, ts.DB)
+	seed, err := os.ReadFile(filepath.Join("..", "..", "migrations", "seed_essential.sql"))
+	require.NoError(t, err)
+	require.NoError(t, ts.DB.Exec(string(seed)).Error)
+	return ts.DB
 }

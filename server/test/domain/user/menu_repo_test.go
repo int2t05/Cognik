@@ -5,31 +5,17 @@ package user_test
 
 import (
 	"context"
-	"strconv"
 	"testing"
 
 	"cognik/internal/domain/user/role"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
+	"cognik/test/shared/dbutil"
 
 	"gorm.io/gorm"
 )
 
 func setupMenuTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	port, _ := strconv.Atoi(getEnv("TEST_DB_PORT", "5432"))
-	db, err := database.Init(config.DatabaseConfig{
-		Host: getEnv("TEST_DB_HOST", "localhost"), Port: port,
-		User: getEnv("TEST_DB_USER", "cognik"), Password: getEnv("TEST_DB_PASSWORD", "cognik_dev"),
-		DBName: getEnv("TEST_DB_NAME", "cognik_test"), SSLMode: getEnv("TEST_DB_SSLMODE", "disable"),
-	})
-	if err != nil {
-		t.Fatalf("连接测试数据库失败: %v", err)
-	}
-
-	if err := database.AutoMigrate(db, 1536); err != nil {
-		t.Fatalf("AutoMigrate 失败: %v", err)
-	}
+	db := dbutil.Open(t)
 	db.Exec(`CREATE TABLE IF NOT EXISTS menus (
 		id BIGSERIAL PRIMARY KEY, name VARCHAR(64) NOT NULL, path VARCHAR(255),
 		icon VARCHAR(64), parent_id BIGINT DEFAULT 0, sort_order INT DEFAULT 0,

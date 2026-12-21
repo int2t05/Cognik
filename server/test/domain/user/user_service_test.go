@@ -8,37 +8,21 @@ import (
 
 	"cognik/internal/domain/system/audit"
 	"cognik/internal/domain/user/account"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/shared/model"
 	"cognik/internal/shared/pkg/errcode"
+	"cognik/test/shared/dbutil"
 
 	"gorm.io/gorm"
 )
 
 var userSvcDB *gorm.DB
 
-func init() {
-	cfg := config.DatabaseConfig{
-		Host:     "localhost",
-		Port:     5432,
-		User:     "cognik",
-		Password: "cognik_dev",
-		DBName:   "cognik_test",
-		SSLMode:  "disable",
-	}
-	db, err := database.Init(cfg)
-	if err != nil {
-		panic(err)
-	}
-	userSvcDB = db
-}
-
 func setupUserService(t *testing.T) (*account.UserService, *model.User) {
 	t.Helper()
+	userSvcDB = dbutil.Open(t)
 	repo := account.NewUserRepo(userSvcDB)
 	auditRepo := audit.NewAuditRepo(userSvcDB)
-	svc := account.NewUserService(repo, audit.NewAuditService(auditRepo), userSvcDB, nil)
+	svc := account.NewUserService(repo, audit.NewAuditService(auditRepo), userSvcDB)
 
 	// 创建测试用户
 	user := &model.User{
@@ -145,7 +129,7 @@ func TestUserService_Restore_Success(t *testing.T) {
 	svc, user := setupUserService(t)
 	userSvcDB.Model(user).Update("status", 2)
 
-	err := svc.Restore(bgCtx, user.ID)
+	err := svc.Restore(bgCtx, user.ID, 1)
 	if err != nil {
 		t.Fatalf("期望无错误, got %v", err)
 	}
@@ -160,7 +144,7 @@ func TestUserService_Restore_Success(t *testing.T) {
 func TestUserService_Restore_AlreadyActive(t *testing.T) {
 	svc, user := setupUserService(t)
 
-	err := svc.Restore(bgCtx, user.ID)
+	err := svc.Restore(bgCtx, user.ID, 1)
 	if err == nil {
 		t.Fatal("期望错误, got nil")
 	}
@@ -172,7 +156,7 @@ func TestUserService_Restore_AlreadyActive(t *testing.T) {
 func TestUserService_Restore_NotFound(t *testing.T) {
 	svc, _ := setupUserService(t)
 
-	err := svc.Restore(bgCtx, 999999)
+	err := svc.Restore(bgCtx, 999999, 1)
 	if err == nil {
 		t.Fatal("期望错误, got nil")
 	}

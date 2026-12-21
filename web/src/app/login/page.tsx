@@ -18,7 +18,7 @@ import { translateError } from '@/lib/api/error';
 import { getAppName } from '@/lib/config/defaults';
 import { getPublicConfig } from '@/lib/api/config';
 import { apiFetch } from '@/lib/api/client';
-import { hasAdminAccess } from '@/lib/roles';
+import { loginDestination } from '@/lib/roles';
 import { saveLoginAccount } from '@/lib/account-store';
 import { LogIn, Loader2 } from 'lucide-react';
 
@@ -67,16 +67,10 @@ export default function LoginPage() {
       saveLoginAccount({
         username: data.user.username,
         realName: data.user.real_name,
-        token: data.access_token,
         refreshToken: data.refresh_token,
-        roles: data.roles,
-        permissions: data.permissions,
-        menus: data.menus,
       });
 
-      // 根据角色跳转
-      const isAdmin = hasAdminAccess(data.permissions);
-      router.push(isAdmin ? '/admin/dashboard' : '/portal/chat');
+      router.push(loginDestination(data.permissions));
     } catch (err: unknown) {
       toast.error(translateError(err, t, t('auth.loginFailed')));
     } finally {

@@ -2,12 +2,339 @@ package rag_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"cognik/internal/rag"
+
+	"github.com/stretchr/testify/require"
 )
+
+type bm25FieldsSegmenter struct{}
+
+func (bm25FieldsSegmenter) Segment(text string) []string { return strings.Fields(text) }
+func (bm25FieldsSegmenter) Close()                       {}
+
+// BenchmarkBM25_BuildWithTags 测量多篇文章共享标签时的分块建索引开销。
+func BenchmarkBM25_BuildWithTags(b *testing.B) {
+	segmenter := rag.NewGseSegmenter()
+	require.True(b, segmenter.Loaded())
+	b.Cleanup(segmenter.Close)
+	docs := make([]rag.BM25Document, 1_000)
+	for i := range docs {
+		docs[i] = rag.BM25Document{
+			ChunkID: int64(i + 1), ArticleID: int64(i/10 + 1),
+			Title:   fmt.Sprintf("索引维护 第%d篇", i/10+1),
+			Content: fmt.Sprintf("第%d条操作记录。发布知识文档后检查部署节点是否完成索引。", i+1),
+			Tags:    []string{"检索性能与实例容量", "分布式服务运维检查", "故障排查和数据恢复"},
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		rag.NewBM25Retriever(segmenter, 0).BuildIndex(1, docs)
+	}
+}
+
+type bm25CountingSegmenter struct {
+	bm25FieldsSegmenter
+	calls map[string]int
+}
+
+func (s bm25CountingSegmenter) Segment(text string) []string {
+	s.calls[text]++
+	return s.bm25FieldsSegmenter.Segment(text)
+}
+
+func TestBM25_FullArticleKeepsOriginalText(t *testing.T) {
+	const article = "# 版本号？\n\n代号 ＡＢＣ"
+	r := rag.NewBM25Retriever(bm25FieldsSegmenter{}, 0)
+	r.BuildIndex(1, []rag.BM25Document{{ChunkID: 1, ArticleID: 1, Content: article, FullBody: true}})
+	results, err := r.Retrieve(t.Context(), "ABC", 1, 1)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.True(t, results[0].FullBody)
+	require.Equal(t, article, results[0].Content)
+}
+
+func TestBM25_SnapshotCoverage(t *testing.T) {
+	r := rag.NewBM25Retriever(bm25FieldsSegmenter{}, 0)
+	docs := []rag.BM25Document{
+		{ChunkID: 1, ArticleID: 10, Content: "alpha", FullBody: true},
+		{ChunkID: 2, ArticleID: 20, Content: "beta", FullBody: true},
+	}
+	r.BuildIndex(1, docs)
+	a := rag.RetrievalResult{ChunkID: 1, ArticleID: 10, Content: "alpha", FullBody: true}
+	b := rag.RetrievalResult{ChunkID: 2, ArticleID: 20, Content: "beta", FullBody: true}
+	hits := []rag.RetrievalResult{b, a}
+	require.True(t, r.CoversSnapshot(1, hits))
+	require.False(t, r.CoversSnapshot(2, hits))
+	require.False(t, r.CoversSnapshot(1, hits[:1]))
+	require.False(t, r.CoversSnapshot(1, []rag.RetrievalResult{a, a}))
+	hits[0].FullBody = false
+	require.False(t, r.CoversSnapshot(1, hits))
+	hits[0] = b
+	docs[1].Content = "changed"
+	r.BuildIndex(1, docs)
+	require.False(t, r.CoversSnapshot(1, hits))
+}
+
+// 共享标签只分词一次，重复标签仍保留原有词频权重。
+func TestBM25_TagTokenReusePreservesWeights(t *testing.T) {
+	segmenter := bm25CountingSegmenter{calls: make(map[string]int)}
+	r := rag.NewBM25Retriever(segmenter, 0)
+	r.BuildIndex(1, []rag.BM25Document{
+		{ChunkID: 1, Content: "record", Tags: []string{"shared"}},
+		{ChunkID: 2, Content: "record", Tags: []string{"shared", "shared"}},
+	})
+	require.Equal(t, 1, segmenter.calls["shared"])
+	results, err := r.Retrieve(t.Context(), "shared", 1, 10)
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+	require.EqualValues(t, 2, results[0].ChunkID)
+	require.Greater(t, results[0].Score, results[1].Score)
+}
+
+// Top K 应先应用元数据过滤，同分时按分块 ID 排序。
+func TestBM25_TopKPreservesScoresAndFilters(t *testing.T) {
+	r := rag.NewBM25Retriever(bm25FieldsSegmenter{}, 0)
+	r.BuildIndex(1, []rag.BM25Document{
+		{ChunkID: 8, Content: "shared other", ArticleType: "guide", Tags: []string{"ops"}},
+		{ChunkID: 6, Content: "shared shared", ArticleType: "reference", Tags: []string{"ops"}},
+		{ChunkID: 4, Content: "shared other", ArticleType: "guide", Tags: []string{"ops"}},
+		{ChunkID: 2, Content: "shared other", ArticleType: "guide", Tags: []string{"other"}},
+		{ChunkID: 1, Content: "shared other", ArticleType: "guide", Tags: []string{"ops"}},
+	})
+
+	all, err := r.Retrieve(t.Context(), "shared", 1, 10)
+	require.NoError(t, err)
+	require.Len(t, all, 5)
+	for i, id := range []int64{6, 1, 2, 4, 8} {
+		require.Equal(t, id, all[i].ChunkID)
+	}
+	best, err := r.Retrieve(t.Context(), "shared", 1, 1)
+	require.NoError(t, err)
+	require.Equal(t, all[:1], best)
+	filtered, err := r.RetrieveFiltered(t.Context(), "shared", 1, 2, rag.MetaFilter{
+		ArticleType: "guide", Tags: []string{"ops"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []rag.RetrievalResult{all[1], all[3]}, filtered)
+}
+
+// bm25TestSource 用可控快照覆盖读取失败、版本跳跃和并发提交。
+type bm25TestSource struct {
+	revision func() int64
+	snapshot func(context.Context, *int64) (rag.BM25Snapshot, error)
+}
+
+func (s bm25TestSource) BM25Revision(context.Context, int64) (int64, error) {
+	return s.revision(), nil
+}
+
+func (s bm25TestSource) BM25Snapshot(ctx context.Context, _ int64, since *int64) (rag.BM25Snapshot, error) {
+	return s.snapshot(ctx, since)
+}
+
+// 更新词频、分块和元数据后，增量结果及分数应与同一语料全量重建一致。
+func TestBM25_ArticleChangesMatchFullRebuild(t *testing.T) {
+	docs := []rag.BM25Document{
+		{ChunkID: 1, ArticleID: 1, Content: "shared oldword 旧值ERR-404 提供夜间寄存服务", Tags: []string{"oldtag"}, ArticleType: "guide"},
+		{ChunkID: 2, ArticleID: 1, Content: "shared fragment"},
+		{ChunkID: 3, ArticleID: 2, Content: "shared unchanged"},
+	}
+	fullLoads := 0
+	var revision int64
+	var deltas [][]int64
+	changes := make(map[int64]int64)
+	mark := func(articleIDs ...int64) {
+		for _, id := range articleIDs {
+			revision++
+			changes[id] = revision
+		}
+	}
+	failNext := false
+	retriever := rag.NewBM25Retriever(bm25FieldsSegmenter{}, time.Hour).WithSource(bm25TestSource{
+		revision: func() int64 { return revision },
+		snapshot: func(_ context.Context, since *int64) (rag.BM25Snapshot, error) {
+			snapshot := rag.BM25Snapshot{Revision: revision}
+			if since == nil {
+				fullLoads++
+				snapshot.Documents = docs
+				return snapshot, nil
+			}
+			for id, changedAt := range changes {
+				if changedAt > *since {
+					snapshot.ArticleIDs = append(snapshot.ArticleIDs, id)
+				}
+			}
+			deltas = append(deltas, snapshot.ArticleIDs)
+			if failNext {
+				failNext = false
+				return snapshot, errors.New("测试数据库暂时不可用")
+			}
+			for _, doc := range docs {
+				if changes[doc.ArticleID] > *since {
+					snapshot.Documents = append(snapshot.Documents, doc)
+				}
+			}
+			return snapshot, nil
+		},
+	})
+	compare := func() {
+		t.Helper()
+		rebuilt := rag.NewBM25Retriever(bm25FieldsSegmenter{}, 0)
+		rebuilt.BuildIndex(1, docs)
+		for _, query := range []string{"shared", "oldword fragment oldtag", "newtag", "replacement", "unchanged", "查询ERR-404", "查询ERR-405", "夜间寄存", "白天寄存"} {
+			for _, filter := range []rag.MetaFilter{{}, {ArticleType: "guide"}, {Tags: []string{"newtag"}}} {
+				got, err := retriever.RetrieveFiltered(t.Context(), query, 1, 5, filter)
+				require.NoError(t, err)
+				want, err := rebuilt.RetrieveFiltered(t.Context(), query, 1, 5, filter)
+				require.NoError(t, err)
+				require.Equal(t, want, got, "%s, %+v", query, filter)
+			}
+		}
+	}
+	compare()
+	docs = []rag.BM25Document{
+		{ChunkID: 1, ArticleID: 1, Content: "shared shared replacement text 新值ERR-405 提供白天寄存服务", Title: "updated", Tags: []string{"newtag"}, ArticleType: "reference"},
+		docs[2],
+		{ChunkID: 4, ArticleID: 3, Content: "shared new fragment"},
+	}
+	mark(1, 3, 1)
+	failNext = true
+	stale, err := retriever.Retrieve(t.Context(), "oldword", 1, 5)
+	require.Error(t, err)
+	require.Empty(t, stale, "读取失败不能返回待更新的旧文章")
+	compare()
+
+	docs = docs[1:]
+	mark(1)
+	compare()
+	docs = docs[:1]
+	mark(3)
+	compare()
+
+	require.Equal(t, 1, fullLoads)
+	require.Len(t, deltas, 4)
+	require.ElementsMatch(t, []int64{1, 3}, deltas[0])
+	require.ElementsMatch(t, []int64{1, 3}, deltas[1])
+	require.Equal(t, []int64{1}, deltas[2])
+	require.Equal(t, []int64{3}, deltas[3])
+}
+
+// 已观察到新版本的请求即使与旧快照共用加载过程，也必须等到新版本。
+func TestBM25_ConcurrentRevisionRefresh(t *testing.T) {
+	for _, warm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("warm=%t", warm), func(t *testing.T) {
+			started, release, observed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var revision, loads atomic.Int64
+			retriever := rag.NewBM25Retriever(bm25FieldsSegmenter{}, time.Hour).WithSource(bm25TestSource{
+				revision: func() int64 {
+					current := revision.Load()
+					if current == 2 {
+						close(observed)
+					}
+					return current
+				},
+				snapshot: func(ctx context.Context, since *int64) (rag.BM25Snapshot, error) {
+					loads.Add(1)
+					current := revision.Load()
+					if current == 1 {
+						close(started)
+						select {
+						case <-release:
+						case <-ctx.Done():
+							return rag.BM25Snapshot{}, ctx.Err()
+						}
+					}
+					snapshot := rag.BM25Snapshot{
+						Revision:  current,
+						Documents: []rag.BM25Document{{ChunkID: current + 1, ArticleID: 1, Content: "result"}},
+					}
+					if since != nil {
+						snapshot.ArticleIDs = []int64{1}
+					}
+					return snapshot, nil
+				},
+			})
+			if warm {
+				_, err := retriever.Retrieve(t.Context(), "result", 1, 5)
+				require.NoError(t, err)
+			}
+			revision.Store(1)
+			older, newer := make(chan error, 1), make(chan []rag.RetrievalResult, 1)
+			go func() {
+				_, err := retriever.Retrieve(t.Context(), "result", 1, 5)
+				older <- err
+			}()
+			<-started
+			revision.Store(2)
+			go func() {
+				results, err := retriever.Retrieve(t.Context(), "result", 1, 5)
+				if err != nil {
+					t.Error(err)
+				}
+				newer <- results
+			}()
+			<-observed
+			close(release)
+			require.NoError(t, <-older)
+			got := <-newer
+			require.Len(t, got, 1)
+			require.EqualValues(t, 3, got[0].ChunkID)
+			if warm {
+				require.EqualValues(t, 3, loads.Load())
+			} else {
+				require.EqualValues(t, 2, loads.Load())
+			}
+		})
+	}
+}
+
+// BenchmarkBM25_RefreshOneArticle 比较单篇变更后的首次检索成本，使用内存语料隔离数据库延迟。
+func BenchmarkBM25_RefreshOneArticle(b *testing.B) {
+	docs := make([]rag.BM25Document, 5000)
+	for i := range docs {
+		id := int64(i + 1)
+		docs[i] = rag.BM25Document{ChunkID: id, ArticleID: id, Content: fmt.Sprintf("shared guide document-%d", id)}
+	}
+	for _, incremental := range []bool{false, true} {
+		name := "full"
+		if incremental {
+			name = "incremental"
+		}
+		b.Run(name, func(b *testing.B) {
+			var revision int64
+			source := bm25TestSource{
+				revision: func() int64 { return revision },
+				snapshot: func(_ context.Context, since *int64) (rag.BM25Snapshot, error) {
+					if since != nil {
+						return rag.BM25Snapshot{Revision: revision, ArticleIDs: []int64{1}, Documents: docs[:1]}, nil
+					}
+					return rag.BM25Snapshot{Revision: revision, Documents: docs}, nil
+				},
+			}
+			retriever := rag.NewBM25Retriever(bm25FieldsSegmenter{}, time.Hour).WithSource(source)
+			retriever.BuildIndex(1, docs)
+			b.ReportAllocs()
+			for b.Loop() {
+				revision++
+				if !incremental {
+					retriever = rag.NewBM25Retriever(bm25FieldsSegmenter{}, time.Hour).WithSource(source)
+				}
+				results, err := retriever.Retrieve(b.Context(), "document-1", 1, 5)
+				if err != nil || len(results) != 1 {
+					b.Fatalf("刷新后应命中唯一分块: 结果数 %d, 错误 %v", len(results), err)
+				}
+			}
+		})
+	}
+}
 
 // =============================================================================
 // 分词测试
@@ -228,5 +555,61 @@ func TestBM25_ResultStructure(t *testing.T) {
 	}
 	if r.Source != "bm25" {
 		t.Errorf("Source = %s, 期望 bm25", r.Source)
+	}
+}
+
+func TestBM25_IdentifierPriority(t *testing.T) {
+	r := rag.NewBM25Retriever(bm25FieldsSegmenter{}, 0)
+	for _, id := range []string{"COGNIK_AI_TOP_K", "ERR-404", "E1024", "v1.2.3"} {
+		query := "查询" + id + "的配置"
+		r.BuildIndex(1, []rag.BM25Document{
+			{ChunkID: 1, ArticleID: 1, Content: "查询 " + id + "0 的配置", Tags: []string{query}, ArticleType: "guide"},
+			{ChunkID: 2, ArticleID: 2, Content: "配置项为「" + id + "」。", ArticleType: "manual"},
+		})
+		hits, err := r.Retrieve(t.Context(), query, 1, 1)
+		require.NoError(t, err)
+		require.Len(t, hits, 1)
+		require.EqualValues(t, 2, hits[0].ChunkID, id)
+		hits, err = r.RetrieveFiltered(t.Context(), query, 1, 1, rag.MetaFilter{ArticleType: "guide"})
+		require.NoError(t, err)
+		require.Len(t, hits, 1)
+		require.EqualValues(t, 1, hits[0].ChunkID)
+	}
+}
+
+func BenchmarkBM25_IdentifierLookup(b *testing.B) {
+	seg := rag.NewGseSegmenter()
+	b.Cleanup(seg.Close)
+	r := rag.NewBM25Retriever(seg, 0)
+	docs := make([]rag.BM25Document, 10000)
+	for i := range docs {
+		docs[i] = rag.BM25Document{ChunkID: int64(i + 1), ArticleID: int64(i + 1), Content: fmt.Sprintf("系统错误码 ERR-%05d，检查配置并重新连接。", i)}
+	}
+	r.BuildIndex(1, docs)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		hits, err := r.Retrieve(b.Context(), "如何解决 ERR-01234？", 1, 5)
+		if err != nil || len(hits) == 0 || hits[0].ChunkID != 1235 {
+			b.Fatal("未命中指定错误码", err)
+		}
+	}
+}
+
+func TestBM25_HanPhrase(t *testing.T) {
+	r := rag.NewBM25Retriever(bm25FieldsSegmenter{}, time.Hour)
+	r.BuildIndex(1, []rag.BM25Document{
+		{ChunkID: 1, ArticleID: 1, Content: "夜间 间寄 寄存", ArticleType: "notice"},
+		{ChunkID: 2, ArticleID: 2, Content: "提供夜间寄存服务", ArticleType: "guide"},
+		{ChunkID: 3, ArticleID: 3, Title: "夜间", Content: "寄存"},
+	})
+	for _, q := range []string{"夜间寄存", "请查“夜间寄存”", "查询「夜间寄存」", "查找\"夜间寄存\""} {
+		hits, err := r.Retrieve(t.Context(), q, 1, 1)
+		require.NoError(t, err)
+		require.Len(t, hits, 1)
+		require.EqualValues(t, 2, hits[0].ChunkID)
+		hits, err = r.RetrieveFiltered(t.Context(), q, 1, 1, rag.MetaFilter{ArticleType: "notice"})
+		require.NoError(t, err)
+		require.Empty(t, hits)
 	}
 }

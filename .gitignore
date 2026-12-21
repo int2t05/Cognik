@@ -75,9 +75,7 @@ web/playwright-report/
 *.exe
 
 # === 非正式产物（调研/审计/参考仓库/原型/设计参考） ===
-# 正式文档见 CLAUDE.md §8；以下为开发过程辅助，不进 main
-docs/research/
-docs/audit/
+# 正式文档见 AGENTS.md §5；以下为开发过程辅助，不进 main
 docs/design/
 reference/
 prototype/

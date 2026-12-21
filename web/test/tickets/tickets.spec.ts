@@ -1,119 +1,49 @@
-/**
- * 申告管理 E2E 测试 — 门户提交 + 后台处理完整流程。
- *
- * 覆盖：门户端列表/新建/提交流程、后台端列表/筛选/详情。
- * 避免 waitForTimeout，改用 waitForResponse 和断言超时。
- */
-import { test, expect, request as pwRequest } from '@playwright/test';
-import { loginAsAdmin, API_URL, ADMIN_CREDS } from '../helpers';
+/** 验证普通成员提交、经授权团队人员处理，再由提交人回看。 */
+import { randomUUID } from 'node:crypto';
+import { expect, test } from '@playwright/test';
+import { loginAsPortalUser } from '../helpers';
 
-test.describe('门户端申告', () => {
-  test.beforeEach(async ({ page }) => {
-    await loginAsAdmin(page, '/portal/tickets');
-  });
+test('手工工单闭环按权限分配入口并保存处理结果', async ({ page, browser }) => {
+  await loginAsPortalUser(page, '/portal/tickets/new');
+  const title = `项目资料归档请求 ${randomUUID()}`;
+  await page.getByRole('textbox', { name: '工单标题', exact: true }).fill(title);
+  await page.getByRole('textbox', { name: '详细描述', exact: true }).fill('请核对项目资料目录中的归档记录。');
+  await page.getByRole('textbox', { name: '联系电话', exact: true }).fill('13800008881');
+  await page.getByRole('main').getByRole('button', { name: '提交工单' }).click();
+  await expect(page).toHaveURL(/\/portal\/tickets$/);
+  const ownTicket = page.getByRole('link', { name: title, exact: true });
+  await expect(ownTicket).toBeVisible();
+  const ticketPath = await ownTicket.getAttribute('href') ?? '';
+  expect(ticketPath).toMatch(/^\/portal\/tickets\/\d+$/);
 
-  test('列表显示标题', async ({ page }) => {
-    await expect(page.getByRole('heading', { name: '我的申告' })).toBeVisible();
-  });
+  await page.goto('/admin/tickets');
+  await expect(page).toHaveURL(/\/portal\/chat$/);
 
-  test('新建页面有表单', async ({ page }) => {
-    await page.goto('/portal/tickets/new');
-    await expect(page.locator('input, textarea, select').first()).toBeVisible({ timeout: 5000 });
-  });
-
-  test('完整提交流程：填写 → 提交 → 跳转列表', async ({ page }) => {
-    await page.goto('/portal/tickets/new');
-    await expect(page.getByRole('heading', { name: '提交申告' })).toBeVisible({ timeout: 5000 });
-
-    // 使用 label 定位表单字段
-    await page.getByLabel('申告标题').fill('E2E 测试申告 — 网络故障');
-    await page.getByLabel('详细描述').fill('自动化测试：无法连接公司 VPN，请协助处理。');
-    await page.getByLabel('联系电话').fill('13800001111');
-
-    // 等待创建申告的 API 响应
-    const createTicketPromise = page.waitForResponse(
-      (res) => res.url().includes('/api/v1/tickets') && res.request().method() === 'POST',
-      { timeout: 10000 },
-    );
-
-    // 提交按钮 — main 内限定为表单按钮，排除导航栏同名按钮
-    const submitBtn = page.locator('main').getByRole('button', { name: '提交申告' });
-    await expect(submitBtn).toBeEnabled({ timeout: 3000 });
-    await submitBtn.click();
-
-    // 等待 API 响应或页面跳转
-    await Promise.race([
-      createTicketPromise.then(() => {}),
-      page.waitForURL(/\/portal\/tickets$/, { timeout: 8000 }).catch(() => {}),
-    ]);
-
-    // 提交后导航到列表页或显示错误提示——至少页面未崩溃
-    const onListPage = await page.getByRole('heading', { name: '我的申告' }).isVisible({ timeout: 8000 }).catch(() => false);
-    const onNewPage = await page.getByRole('heading', { name: '提交申告' }).isVisible().catch(() => false);
-    expect(onListPage || onNewPage).toBe(true);
-  });
-
-  test('表格有数据', async ({ page }) => {
-    await expect(page.locator('table')).toBeVisible({ timeout: 5000 });
-  });
-});
-
-test.describe('后台申告管理', () => {
-  test.beforeEach(async ({ page }) => {
-    await loginAsAdmin(page, '/admin/tickets');
-  });
-
-  test('列表和筛选', async ({ page }) => {
-    await expect(page.getByRole('heading', { name: '申告管理' })).toBeVisible();
-    await expect(page.locator('table')).toBeVisible({ timeout: 5000 });
-  });
-
-  test('按状态筛选', async ({ page }) => {
-    // 点击"待处理"筛选
-    const filterBtn = page.locator('button').filter({ hasText: '待处理' });
-    if (await filterBtn.isVisible().catch(() => false)) {
-      await filterBtn.click();
-      // 等待筛选结果刷新
-      await page.waitForResponse(
-        (res) => res.url().includes('/api/v1/tickets') && res.status() === 200,
-        { timeout: 5000 },
-      ).catch(() => {});
-      await expect(page.locator('table')).toBeVisible({ timeout: 3000 });
-    }
-  });
-
-  test('申告详情页可访问', async ({ page }) => {
-    // 表格行中的链接点击
-    const firstLink = page.locator('table a').first();
-    if (await firstLink.isVisible().catch(() => false)) {
-      // 等待导航而非检查 URL 不等
-      const responsePromise = page.waitForResponse(
-        (res) => res.url().includes('/api/v1/tickets/') && res.status() === 200,
-        { timeout: 5000 },
-      );
-      await firstLink.click();
-      await responsePromise.catch(() => {});
-      // 确认详情页面有内容（标题或详情区域）
-      const detailContent = page.locator('main h2, main h3, [class*="detail"], [class*="Detail"]').first();
-      if (await detailContent.isVisible().catch(() => false)) {
-        await expect(detailContent).toBeVisible({ timeout: 5000 });
-      }
-    }
-  });
-});
-
-// 清理：删除 E2E 测试创建的申告
-test.afterAll(async () => {
-  const ctx = await pwRequest.newContext();
+  const operator = await browser.newContext({ baseURL: new URL(page.url()).origin, locale: 'zh-CN' });
   try {
-    const loginRes = await ctx.post(`${API_URL}/api/v1/auth/login`, {
-      data: ADMIN_CREDS,
-      headers: { 'Content-Type': 'application/json' },
-    });
-    if (loginRes.ok()) {
-      await ctx.post(`${API_URL}/api/v1/test/e2e-cleanup`).catch(() => {});
-    }
+    const workPage = await operator.newPage();
+    await workPage.goto('/login');
+    await workPage.getByLabel('用户名').fill(process.env.PLAYWRIGHT_OPERATOR_USERNAME || 'operator1');
+    await workPage.getByLabel('密码', { exact: true }).fill('Operator@123');
+    await workPage.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(workPage).toHaveURL(/\/admin\/tickets$/, { timeout: 5_000 });
+    const navigation = workPage.getByRole('navigation');
+    await expect(navigation.getByRole('button', { name: '工单管理', exact: true })).toBeVisible();
+    await expect(navigation.getByRole('button', { name: '系统配置', exact: true })).toHaveCount(0);
+    await workPage.getByRole('link', { name: title, exact: true }).click();
+    await workPage.getByRole('button', { name: '开始处理' }).click();
+    await workPage.getByText('处理中', { exact: true }).waitFor();
+    const result = '已核对目录和归档记录。';
+    await workPage.getByPlaceholder('可选：填写处理结果；索要补充时必填').fill(result);
+    await workPage.getByRole('button', { name: '标记解决' }).click();
+    await expect(workPage.getByText('已解决', { exact: true })).toBeVisible();
+
+    await workPage.goto('/admin/config/system');
+    await expect(workPage).toHaveURL(/\/portal\/chat$/);
+    await page.goto(ticketPath);
+    await expect(page.getByText('已解决', { exact: true })).toBeVisible();
+    await expect(page.getByText(result, { exact: true })).toBeVisible();
   } finally {
-    await ctx.dispose();
+    await operator.close();
   }
 });

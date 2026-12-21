@@ -1,15 +1,16 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 # Cognik All-in-One entrypoint
-# 首次启动：initdb → 建库 → supervisord
-# 后续启动：直接 supervisord
+# 初始化本地 PostgreSQL，再由 supervisord 管理常驻进程。
 
-PGDATA="${PGDATA:-/data/postgresql/pgdata}"
+export PGDATA="${PGDATA:-/data/postgresql/pgdata}"
 PG_BIN="/usr/lib/postgresql/18/bin"
-PG_USER="${POSTGRES_USER:-cognik}"
-PG_PASS="${POSTGRES_PASSWORD:-cognik_dev}"
-PG_DB="${POSTGRES_DB:-cognik}"
+
+# 初始化程序和 Go 服务共用同一套账号配置。
+export COGNIK_DATABASE_USER="${COGNIK_DATABASE_USER:-${POSTGRES_USER:-cognik}}"
+export COGNIK_DATABASE_PASSWORD="${COGNIK_DATABASE_PASSWORD:-${POSTGRES_PASSWORD:-cognik_dev}}"
+export COGNIK_DATABASE_DBNAME="${COGNIK_DATABASE_DBNAME:-${POSTGRES_DB:-cognik}}"
 
 log() { echo "[entrypoint] $(date +%H:%M:%S) $*"; }
 
@@ -19,37 +20,42 @@ init_pgdata() {
         return 0
     fi
     log "First run: initdb..."
-    mkdir -p "$(dirname "$PGDATA")"
-    chown -R postgres:postgres "$(dirname "$PGDATA")"
-    su - postgres -c "${PG_BIN}/initdb -D ${PGDATA} \
-        --auth-host=scram-sha-256 --auth-local=peer \
-        --encoding=UTF-8 --locale=C"
-    # 允许本地 TCP 密码连接
-    cat >> "${PGDATA}/pg_hba.conf" <<'HBA'
-host all all 127.0.0.1/32 scram-sha-256
-host all all ::1/128 scram-sha-256
-HBA
+    install -d -m 0700 -o postgres -g postgres "$PGDATA"
+    runuser -u postgres -- "${PG_BIN}/initdb" -D "$PGDATA" \
+        --auth-host=scram-sha-256 --auth-local=peer --encoding=UTF-8 --locale=C
     log "initdb done"
+}
+
+stop_temp_postgres() {
+    runuser -u postgres -- "${PG_BIN}/pg_ctl" -D "$PGDATA" -m fast -w stop
 }
 
 init_database() {
     log "Starting temp PostgreSQL..."
-    su - postgres -c "${PG_BIN}/pg_ctl -D ${PGDATA} -l /tmp/pg-init.log start"
-    for i in $(seq 1 30); do
-        su - postgres -c "${PG_BIN}/pg_isready -q" 2>/dev/null && break
-        sleep 1
-    done
+    runuser -u postgres -- "${PG_BIN}/pg_ctl" -D "$PGDATA" -l "$PGDATA/init.log" -w start
+    trap stop_temp_postgres EXIT
 
-    echo "ALTER USER postgres PASSWORD '${PG_PASS}';" | su - postgres -c "${PG_BIN}/psql"
-    su - postgres -c "${PG_BIN}/psql -tAc \
-        \"SELECT 1 FROM pg_roles WHERE rolname='${PG_USER}';\"" | grep -q 1 || \
-        echo "CREATE USER ${PG_USER} WITH PASSWORD '${PG_PASS}' SUPERUSER;" | su - postgres -c "${PG_BIN}/psql"
-    su - postgres -c "${PG_BIN}/psql -tAc \
-        \"SELECT 1 FROM pg_database WHERE datname='${PG_DB}';\"" | grep -q 1 || \
-        su - postgres -c "${PG_BIN}/psql -c \"CREATE DATABASE ${PG_DB} OWNER ${PG_USER};\""
+    # 从环境读取凭据，按 SQL 标识符和字符串规则转义。已有密码由数据库保留。
+    runuser -u postgres -- "${PG_BIN}/psql" -X -v ON_ERROR_STOP=1 -d postgres <<'SQL'
+\getenv app_user COGNIK_DATABASE_USER
+\getenv app_password COGNIK_DATABASE_PASSWORD
+\getenv app_db COGNIK_DATABASE_DBNAME
+SELECT format('CREATE ROLE %I LOGIN', :'app_user')
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'app_user')
+\gexec
+SELECT format('ALTER ROLE %I PASSWORD %L', :'app_user', :'app_password')
+FROM pg_authid WHERE rolname = :'app_user' AND rolpassword IS NULL
+\gexec
+SELECT format('CREATE DATABASE %I OWNER %I', :'app_db', :'app_user')
+WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'app_db')
+\gexec
+SQL
+    runuser -u postgres -- "${PG_BIN}/psql" -X -v ON_ERROR_STOP=1 \
+        --dbname="$COGNIK_DATABASE_DBNAME" -c 'CREATE EXTENSION IF NOT EXISTS vector'
 
     log "Database ready (seed data loads via AutoSeed on server start)"
-    su - postgres -c "${PG_BIN}/pg_ctl -D ${PGDATA} stop"
+    stop_temp_postgres
+    trap - EXIT
 }
 
 log "=== Cognik All-in-One Starting ==="

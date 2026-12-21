@@ -2,11 +2,12 @@
 package knowledge
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"path/filepath"
@@ -78,12 +79,13 @@ func handleServiceError(c *gin.Context, err error) {
 
 // KnowledgeHandler 知识库管理接口。
 type KnowledgeHandler struct {
-	svc *KnowledgeService
+	svc        *KnowledgeService
+	parseSlots chan struct{}
 }
 
 // NewKnowledgeHandler 创建 KnowledgeHandler 实例。
 func NewKnowledgeHandler(svc *KnowledgeService) *KnowledgeHandler {
-	return &KnowledgeHandler{svc: svc}
+	return &KnowledgeHandler{svc: svc, parseSlots: make(chan struct{}, 4)}
 }
 
 // =============================================================================
@@ -99,15 +101,16 @@ func (h *KnowledgeHandler) ListKBsForPortal(c *gin.Context) {
 		handleServiceError(c, err)
 		return
 	}
-	// 门户端仅返回 id/name/description，不暴露 embedding_model/vector_dimension 等管理字段
+	// 门户端仅返回 id/name/description/scope，不暴露 embedding_model/vector_dimension 等管理字段
 	type portalKB struct {
+		Scope       string `json:"scope"`
 		ID          int64  `json:"id"`
 		Name        string `json:"name"`
 		Description string `json:"description"`
 	}
 	result := make([]portalKB, len(kbs))
 	for i, kb := range kbs {
-		result[i] = portalKB{ID: kb.ID, Name: kb.Name, Description: kb.Description}
+		result[i] = portalKB{Scope: kb.Scope, ID: kb.ID, Name: kb.Name, Description: kb.Description}
 	}
 	response.Success(c, result)
 }
@@ -298,7 +301,83 @@ func (h *KnowledgeHandler) Publish(c *gin.Context) {
 	response.Success(c, nil)
 }
 
-// Disable 停用文章（从 pgvector 删除向量）。
+// RevisionHistory 分页读取文章历史正文。
+func (h *KnowledgeHandler) RevisionHistory(c *gin.Context) {
+	id, ok := parseID(c, "id")
+	if !ok {
+		return
+	}
+	before, err := strconv.ParseInt(c.DefaultQuery("before", "0"), 10, 64)
+	if err != nil || before < 0 {
+		response.Error(c, errcode.ErrParam, "无效的版本游标")
+		return
+	}
+	current, entries, paused, err := h.svc.RevisionHistory(c.Request.Context(), id, before)
+	if err != nil {
+		handleServiceError(c, err)
+		return
+	}
+	response.Success(c, gin.H{"current_version": current, "checks_paused": paused, "entries": entries[:min(10, len(entries))], "has_more": len(entries) > 10})
+}
+
+// ResumeSourceChecks 重新调度指定文章，不更改全局 Turbo 设置。
+func (h *KnowledgeHandler) ResumeSourceChecks(c *gin.Context) {
+	id, ok := parseID(c, "id")
+	if !ok {
+		return
+	}
+	version, ok := parseID(c, "version")
+	if !ok {
+		return
+	}
+	userID, _ := getCurrentUserID(c)
+	if err := h.svc.ResumeSourceChecks(c.Request.Context(), id, version, userID); err != nil {
+		handleServiceError(c, err)
+		return
+	}
+	response.Success(c, nil)
+}
+
+// RestoreRevision 请求须携带查看历史时的在线版本。
+func (h *KnowledgeHandler) RestoreRevision(c *gin.Context) {
+	id, ok := parseID(c, "id")
+	if !ok {
+		return
+	}
+	version, ok := parseID(c, "version")
+	if !ok {
+		return
+	}
+	var input struct {
+		Expected int64 `json:"expected_version" binding:"gt=0"`
+	}
+	if c.ShouldBindJSON(&input) != nil {
+		response.Error(c, errcode.ErrParam, "请提供当前文章版本")
+		return
+	}
+	userID, _ := getCurrentUserID(c)
+	if err := h.svc.RestoreRevision(c.Request.Context(), id, version, input.Expected, userID); err != nil {
+		handleServiceError(c, err)
+		return
+	}
+	response.Success(c, nil)
+}
+
+// Reindex 登记已发布文章的在线索引重建。
+func (h *KnowledgeHandler) Reindex(c *gin.Context) {
+	id, ok := parseID(c, "id")
+	if !ok {
+		return
+	}
+	userID, _ := getCurrentUserID(c)
+	if err := h.svc.Reindex(c.Request.Context(), id, userID); err != nil {
+		handleServiceError(c, err)
+		return
+	}
+	response.Success(c, nil)
+}
+
+// Disable 停用文章，保留分块供再次启用时复用。
 //
 // POST /api/v1/admin/articles/:id/disable
 func (h *KnowledgeHandler) Disable(c *gin.Context) {
@@ -407,10 +486,13 @@ func (h *KnowledgeHandler) UploadDocuments(c *gin.Context) {
 		return
 	}
 
-	if err := c.Request.ParseMultipartForm(32 << 20); err != nil {
+	maxSize := h.svc.GetUploadConfig().MaxUploadSize
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxSize*maxUploadFileCount+(1<<20))
+	if err := c.Request.ParseMultipartForm(4 << 20); err != nil {
 		response.Error(c, errcode.ErrParam, "文件上传解析失败: "+err.Error())
 		return
 	}
+	defer c.Request.MultipartForm.RemoveAll()
 	files := c.Request.MultipartForm.File["files"]
 	if len(files) == 0 {
 		response.Error(c, errcode.ErrParam, "未选择文件（字段名: files）")
@@ -434,16 +516,21 @@ func (h *KnowledgeHandler) UploadDocuments(c *gin.Context) {
 	// 预分配结果切片：每个 goroutine 只写自己的 index，无需互斥锁
 	results := make([]dto.DocumentUploadItem, len(files))
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 4) // 并发度 4，避免大文件解析打满内存与连接
+	ctx := c.Request.Context()
 
 	for i, fh := range files {
 		wg.Add(1)
 		go func(idx int, fh *multipart.FileHeader) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
 			item := dto.DocumentUploadItem{FileName: fh.Filename, FileSize: fh.Size}
+			select {
+			case h.parseSlots <- struct{}{}:
+				defer func() { <-h.parseSlots }()
+			case <-ctx.Done():
+				item.ErrorMsg = "文档上传已取消"
+				results[idx] = item
+				return
+			}
 
 			fileType, reader, err := sniffFileType(fh)
 			if err != nil {
@@ -454,7 +541,7 @@ func (h *KnowledgeHandler) UploadDocuments(c *gin.Context) {
 			defer reader.Close()
 			item.FileType = fileType
 
-			article, err := h.svc.UploadDocuments(c.Request.Context(), kbID, userID, fh.Filename, fileType, fh.Size, tags, reader)
+			article, err := h.svc.UploadDocuments(ctx, kbID, userID, fh.Filename, fileType, fh.Size, tags, reader)
 			if err != nil {
 				item.ErrorMsg = errcode.ExtractErrMsg(err)
 				results[idx] = item
@@ -482,8 +569,19 @@ func (h *KnowledgeHandler) GetUploadConfig(c *gin.Context) {
 // UploadFile 通用文件上传（文章内嵌图片/附件），存到 article-assets 目录。
 // 返回 { url } 供前端 Markdown 引用，访问走 /api/v1/admin/files/article-assets/{filename}。
 //
-// POST /api/v1/admin/files/upload
+// POST /api/v1/admin/files/upload?article_id=:id
 func (h *KnowledgeHandler) UploadFile(c *gin.Context) {
+	// 以真实文章归属判断能否写入旧的共享附件目录，拒绝未绑定的上传。
+	id, err := strconv.ParseInt(c.Query("article_id"), 10, 64)
+	if err != nil || id <= 0 {
+		response.Error(c, errcode.ErrParam, "请指定所属文章")
+		return
+	}
+	article, err := h.svc.findArticle(c.Request.Context(), id)
+	if err != nil || article.KnowledgeBase.ID != article.KBID || libraryScope(article.KnowledgeBase) != "shared" {
+		response.Error(c, errcode.ErrParam, "仅共享库文章可使用共享附件，请使用个人库附件入口")
+		return
+	}
 	fh, err := c.FormFile("file")
 	if err != nil {
 		response.Error(c, errcode.ErrParam, "未选择文件（字段名: file）")
@@ -507,69 +605,70 @@ func (h *KnowledgeHandler) UploadFile(c *gin.Context) {
 	})
 }
 
-// ServeFile 代理下载 article-assets 目录下的文件（Local 模式 ServeFile，MinIO 预签名重定向）。
+// ServeFile 通过应用接口读取文章附件，沿用知识库访问权限。
 //
 // GET /api/v1/admin/files/article-assets/:filename
 func (h *KnowledgeHandler) ServeFile(c *gin.Context) {
-	filename := c.Param("filename")
-	if filename == "" || strings.ContainsAny(filename, "/\\") {
-		response.Error(c, errcode.ErrParam, "无效的文件名")
-		return
-	}
-	path, err := h.svc.AssetLocalPath(c.Request.Context(), filename)
-	if err != nil {
-		handleServiceError(c, err)
-		return
-	}
-	// MinIO 预签名 URL（http 开头）重定向；否则本地路径 ServeFile
-	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
-		c.Redirect(302, path)
-		return
-	}
-	c.File(path)
+	h.serveStoredFile(c, articleAssetsDir)
 }
 
 // ServeImage 提供全局图片目录下的图片（解析器提取的文档图片，内容寻址命名）。
 // 图片与文章解耦，任何上下文都可访问。GET /api/v1/public/images/:filename
 func (h *KnowledgeHandler) ServeImage(c *gin.Context) {
+	h.serveStoredFile(c, imageDir)
+}
+
+// serveStoredFile 通过应用原址发送内容，支持条件请求和分段下载。
+func (h *KnowledgeHandler) serveStoredFile(c *gin.Context, dir string) {
 	filename := c.Param("filename")
-	if filename == "" || strings.ContainsAny(filename, "/\\") {
+	if filename == "" || filename == "." || filename == ".." || strings.ContainsAny(filename, "/\\:\x00") {
 		response.Error(c, errcode.ErrParam, "无效的文件名")
 		return
 	}
-	url, err := h.svc.GetImageURL(c.Request.Context(), filename)
+	file, err := h.svc.openStoredFile(c.Request.Context(), dir, filename)
+	if errors.Is(err, fs.ErrNotExist) {
+		response.Error(c, errcode.ErrNotFound, "文件不存在")
+		return
+	}
 	if err != nil {
-		handleServiceError(c, err)
+		slog.Warn("读取存储文件失败", "error", err)
+		response.Error(c, errcode.ErrStorageUnavailable, "存储服务不可用")
 		return
 	}
-	// MinIO 预签名 URL（http 开头）重定向；否则本地路径 ServeFile
-	if strings.HasPrefix(url, "http://") || strings.HasPrefix(url, "https://") {
-		c.Redirect(302, url)
-		return
+	defer file.Close()
+
+	// 可直接预览的栅格图像使用固定类型，其余附件作为下载返回。
+	contentType := imageContentType(filename)
+	c.Header("Content-Type", contentType)
+	c.Header("X-Content-Type-Options", "nosniff")
+	if contentType == "application/octet-stream" {
+		c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
 	}
-	c.File(url)
+	http.ServeContent(c.Writer, c.Request, filename, file.ModifiedAt, file)
 }
 
 // sniffFileType 通过 MIME sniffing 检测文件类型（比扩展名更可靠，文本类型回退扩展名）。
 // 返回的 reader 含完整文件内容，调用方负责关闭。
-func sniffFileType(fh *multipart.FileHeader) (string, io.ReadCloser, error) {
+func sniffFileType(fh *multipart.FileHeader) (string, multipart.File, error) {
 	src, err := fh.Open()
 	if err != nil {
 		return "", nil, fmt.Errorf("打开文件失败: %w", err)
 	}
 
 	sniff := make([]byte, 512)
-	n, _ := io.ReadFull(src, sniff)
+	n, err := src.ReadAt(sniff, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		src.Close()
+		return "", nil, fmt.Errorf("读取文件类型失败: %w", err)
+	}
 	sniff = sniff[:n]
-
-	combined := io.NopCloser(io.MultiReader(bytes.NewReader(sniff), src))
 
 	fileType := detectFileType(sniff, fh.Filename)
 	if fileType == "" {
-		combined.Close()
+		src.Close()
 		return "", nil, fmt.Errorf("不支持的文件类型（MIME 检测失败）")
 	}
-	return fileType, combined, nil
+	return fileType, src, nil
 }
 
 // detectFileType 根据 MIME 嗅探结果和扩展名判断文件类型。

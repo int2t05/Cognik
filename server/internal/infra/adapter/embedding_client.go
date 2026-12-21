@@ -4,10 +4,15 @@ package adapter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+
+	"cognik/internal/infra/metrics"
 )
 
 // =============================================================================
@@ -46,21 +51,41 @@ type OpenAIEmbeddingClient struct {
 	baseURL      string
 	apiKey       string
 	defaultModel string
+	dimension    int
 	httpClient   *http.Client
 	maxRetries   int
 	isDashScope  bool
 }
 
+// DefaultModel 返回未指定模型时向提供方发送的模型名。
+func (c *OpenAIEmbeddingClient) DefaultModel() string { return c.defaultModel }
+
 // NewOpenAIEmbeddingClient 创建客户端实例。defaultModel 为请求未指定模型时的回退。
-func NewOpenAIEmbeddingClient(baseURL, apiKey, defaultModel string, timeout time.Duration) *OpenAIEmbeddingClient {
+func NewOpenAIEmbeddingClient(baseURL, apiKey, defaultModel string, dimension int, timeout time.Duration) *OpenAIEmbeddingClient {
+	var host string
+	if endpoint, err := url.Parse(baseURL); err == nil {
+		host = strings.ToLower(endpoint.Hostname())
+	}
 	return &OpenAIEmbeddingClient{
 		baseURL:      strings.TrimRight(baseURL, "/"),
 		apiKey:       apiKey,
 		defaultModel: defaultModel,
+		dimension:    dimension,
 		httpClient:   &http.Client{Timeout: timeout},
 		maxRetries:   defaultMaxRetries,
-		isDashScope:  strings.Contains(baseURL, "dashscope"),
+		isDashScope:  (strings.Contains(host, "dashscope") || strings.HasSuffix(host, ".maas.aliyuncs.com")) && strings.HasSuffix(host, ".aliyuncs.com"),
 	}
+}
+
+// MaxBatchSize 返回提供方允许的最大批次，0 表示使用调用方的上限。
+func (c *OpenAIEmbeddingClient) MaxBatchSize(model string) int {
+	if model == "" {
+		model = c.defaultModel
+	}
+	if c.isDashScope && (model == "text-embedding-v3" || model == "text-embedding-v4") {
+		return 10
+	}
+	return 0
 }
 
 // dashScopeEmbeddingsRequest DashScope 需要 encoding_format 字段才能接受数组 input。
@@ -68,6 +93,7 @@ type dashScopeEmbeddingsRequest struct {
 	Model          string   `json:"model"`
 	Input          []string `json:"input"`
 	EncodingFormat string   `json:"encoding_format"`
+	Dimensions     int      `json:"dimensions,omitempty"`
 }
 
 // embeddingDataItem 单个 embedding 结果。
@@ -86,7 +112,9 @@ type embeddingAPIResponse struct {
 }
 
 // CreateEmbeddings 调用 /v1/embeddings 生成向量。
-func (c *OpenAIEmbeddingClient) CreateEmbeddings(ctx context.Context, req EmbeddingRequest) (*EmbeddingResponse, error) {
+func (c *OpenAIEmbeddingClient) CreateEmbeddings(ctx context.Context, req EmbeddingRequest) (_ *EmbeddingResponse, resultErr error) {
+	started := time.Now()
+	defer func() { metrics.Observe(metrics.Embedding, started, resultErr) }()
 	jsonBody, err := c.marshalRequest(req)
 	if err != nil {
 		return nil, err
@@ -97,7 +125,14 @@ func (c *OpenAIEmbeddingClient) CreateEmbeddings(ctx context.Context, req Embedd
 		return nil, err
 	}
 
-	return c.parseResponse(respBody, len(req.Input))
+	result, err := c.parseResponse(respBody, len(req.Input))
+	if err != nil {
+		return nil, err
+	}
+	if c.dimension > 0 && result.Dimension != c.dimension {
+		return nil, fmt.Errorf("embedding 维度与配置不一致: 期望 %d, 实际 %d", c.dimension, result.Dimension)
+	}
+	return result, nil
 }
 
 // marshalRequest 序列化请求体，DashScope 自动附加 encoding_format。
@@ -107,10 +142,15 @@ func (c *OpenAIEmbeddingClient) marshalRequest(req EmbeddingRequest) ([]byte, er
 		model = c.defaultModel
 	}
 	if c.isDashScope {
+		var dimensions int
+		if model == "text-embedding-v3" || model == "text-embedding-v4" {
+			dimensions = c.dimension
+		}
 		return json.Marshal(dashScopeEmbeddingsRequest{
 			Model:          model,
 			Input:          req.Input,
 			EncodingFormat: "float",
+			Dimensions:     dimensions,
 		})
 	}
 	return json.Marshal(struct {
@@ -139,6 +179,14 @@ func (c *OpenAIEmbeddingClient) doRequest(ctx context.Context, jsonBody []byte) 
 		if err == nil {
 			return resp, nil
 		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var retryable *retryableError
+		var networkErr net.Error
+		if !errors.As(err, &retryable) && (!errors.As(err, &networkErr) || !networkErr.Timeout()) {
+			return nil, err
+		}
 		lastErr = err
 	}
 	return nil, fmt.Errorf("embedding 重试 %d 次后仍失败: %w", c.maxRetries, lastErr)
@@ -150,7 +198,11 @@ func (c *OpenAIEmbeddingClient) parseResponse(respBody []byte, expected int) (*E
 		return nil, fmt.Errorf("解析 embedding 响应失败: %w", err)
 	}
 
+	if len(apiResp.Data) != expected {
+		return nil, fmt.Errorf("embedding 向量数量不匹配: 期望 %d, 实际 %d", expected, len(apiResp.Data))
+	}
 	embeddings := make([][]float32, expected)
+	dim := 0
 	for _, d := range apiResp.Data {
 		if d.Index < 0 || d.Index >= expected {
 			return nil, fmt.Errorf("embedding index 越界: %d (期望 0-%d)", d.Index, expected-1)
@@ -158,12 +210,15 @@ func (c *OpenAIEmbeddingClient) parseResponse(respBody []byte, expected int) (*E
 		if embeddings[d.Index] != nil {
 			return nil, fmt.Errorf("embedding index 重复: %d", d.Index)
 		}
+		if len(d.Embedding) == 0 {
+			return nil, fmt.Errorf("embedding 向量为空: index=%d", d.Index)
+		}
+		if dim == 0 {
+			dim = len(d.Embedding)
+		} else if len(d.Embedding) != dim {
+			return nil, fmt.Errorf("embedding 向量维度不一致: index=%d", d.Index)
+		}
 		embeddings[d.Index] = d.Embedding
-	}
-
-	dim := 0
-	if len(embeddings) > 0 && len(embeddings[0]) > 0 {
-		dim = len(embeddings[0])
 	}
 
 	return &EmbeddingResponse{

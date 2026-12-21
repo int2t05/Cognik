@@ -68,7 +68,7 @@ services:
       - ${LLAMA_MODELS_DIR:-./models}:/models:ro
     command:
       - "--model"
-      - "/models/${COGNIK_LLM_MODEL:-Qwen3-4B-Q4_K_M}.gguf"
+      - "/models/${LLAMA_MODEL_FILE:-Qwen3-4B-Q4_K_M.gguf}"
       - "--host"
       - "0.0.0.0"
       - "--port"

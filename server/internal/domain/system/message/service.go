@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
-	"time"
 
 	"cognik/internal/shared/model"
 	"cognik/internal/shared/pkg/errcode"
@@ -16,87 +14,62 @@ import (
 
 // MessageService 站内消息服务。
 type MessageService struct {
-	repo        *MessageRepo
-	cacheTTL    time.Duration
-	unreadMu    sync.RWMutex
-	unreadCache map[int64]unreadCountCacheEntry
+	repo *MessageRepo
 }
 
-type unreadCountCacheEntry struct {
-	count     int64
-	expiresAt time.Time
-}
-
-const defaultUnreadCountCacheTTL = 15 * time.Second
-
-// NewMessageService 创建 MessageService 实例。
+// NewMessageService 创建消息服务，未读数以数据库为准。
 func NewMessageService(repo *MessageRepo) *MessageService {
-	return NewMessageServiceWithCacheTTL(repo, defaultUnreadCountCacheTTL)
-}
-
-// NewMessageServiceWithCacheTTL 创建 MessageService 实例，并允许测试覆盖未读数缓存 TTL。
-func NewMessageServiceWithCacheTTL(repo *MessageRepo, ttl time.Duration) *MessageService {
-	return &MessageService{
-		repo:        repo,
-		cacheTTL:    ttl,
-		unreadCache: make(map[int64]unreadCountCacheEntry),
-	}
+	return &MessageService{repo: repo}
 }
 
 // =============================================================================
 // 通知方法（被各业务 Service 调用）
 // =============================================================================
 
-func (s *MessageService) notify(ctx context.Context, userID int64, title, content, msgType, relatedType string, relatedID int64) error {
-	msg := &model.Message{
+// notify 将消息写入调用方选择的数据库连接。
+func notify(ctx context.Context, repo *MessageRepo, userID int64, title, content, msgType, relatedType string, relatedID int64) error {
+	return repo.Create(ctx, &model.Message{
 		UserID: userID, Title: title, Content: content,
-		Type: msgType, RelatedType: relatedType, RelatedID: relatedID, IsRead: false,
+		Type: msgType, RelatedType: relatedType, RelatedID: relatedID,
+	})
+}
+
+// NotifyTicket 将工单通知加入工单事务，消息写入失败时由调用方回滚。
+func (s *MessageService) NotifyTicket(ctx context.Context, tx *gorm.DB, msgType string, ticketID, userID int64, ticketTitle string) error {
+	var title, content string
+	switch msgType {
+	case model.MessageTypeTicketSupplement:
+		title = "工单需补充信息"
+		content = "您的工单需要补充更多信息，请尽快登录系统查看并补充相关材料。"
+		if ticketTitle != "" {
+			content = fmt.Sprintf("您的工单「%s」需要补充更多信息，请尽快登录系统查看并补充相关材料。", ticketTitle)
+		}
+	case model.MessageTypeTicketResolved:
+		title = "工单已解决"
+		content = fmt.Sprintf("您的工单「%s」已被标记为已解决，如有疑问请联系团队成员。", ticketTitle)
+	case model.MessageTypeTicketClosed:
+		title = "工单已关闭"
+		content = fmt.Sprintf("您的工单「%s」已被关闭，如有需要请重新提交工单。", ticketTitle)
+	case model.MessageTypeTicketOverdue:
+		title = "工单处理超时"
+		content = fmt.Sprintf("您的工单「%s」已超过处理时限，请尽快处理或重新提交。", ticketTitle)
+	default:
+		return fmt.Errorf("不支持的工单通知类型: %s", msgType)
 	}
-	if err := s.repo.Create(ctx, msg); err != nil {
-		return err
-	}
-	s.invalidateUnread(userID)
-	return nil
-}
-
-// NotifySupplement 通知工单人补充信息（TicketService.request_info 调用）。
-func (s *MessageService) NotifySupplement(ctx context.Context, ticketID int64, userID int64, ticketTitle string) error {
-	content := "您的工单需要补充更多信息，请尽快登录系统查看并补充相关材料。"
-	if ticketTitle != "" {
-		content = fmt.Sprintf("您的工单「%s」需要补充更多信息，请尽快登录系统查看并补充相关材料。", ticketTitle)
-	}
-	return s.notify(ctx, userID, "工单需补充信息", content, model.MessageTypeTicketSupplement, "ticket", ticketID)
-}
-
-// NotifyTicketResolved 通知工单人工单已解决。
-func (s *MessageService) NotifyTicketResolved(ctx context.Context, ticketID int64, userID int64, ticketTitle string) error {
-	content := fmt.Sprintf("您的工单「%s」已被标记为已解决，如有疑问请联系团队成员。", ticketTitle)
-	return s.notify(ctx, userID, "工单已解决", content, model.MessageTypeTicketResolved, "ticket", ticketID)
-}
-
-// NotifyTicketClosed 通知工单人工单已关闭。
-func (s *MessageService) NotifyTicketClosed(ctx context.Context, ticketID int64, userID int64, ticketTitle string) error {
-	content := fmt.Sprintf("您的工单「%s」已被关闭，如有需要请重新提交工单。", ticketTitle)
-	return s.notify(ctx, userID, "工单已关闭", content, model.MessageTypeTicketClosed, "ticket", ticketID)
-}
-
-// NotifyTicketOverdue 通知工单人处理超时（调度器扫描 deadline_at 超时触发）。
-func (s *MessageService) NotifyTicketOverdue(ctx context.Context, ticketID int64, userID int64, ticketTitle string) error {
-	content := fmt.Sprintf("您的工单「%s」已超过处理时限，请尽快处理或重新提交。", ticketTitle)
-	return s.notify(ctx, userID, "工单处理超时", content, model.MessageTypeTicketOverdue, "ticket", ticketID)
+	return notify(ctx, NewMessageRepo(tx), userID, title, content, msgType, "ticket", ticketID)
 }
 
 // NotifyKnowledgeReviewed 通知文章作者审核结果。
-func (s *MessageService) NotifyKnowledgeReviewed(ctx context.Context, articleID int64, articleTitle string, userID int64, approved bool, comment string) error {
+func (s *MessageService) NotifyKnowledgeReviewed(ctx context.Context, tx *gorm.DB, articleID int64, articleTitle string, userID int64, approved bool, comment string) error {
 	if approved {
 		content := fmt.Sprintf("您的文章「%s」已通过审核，可前往发布。", articleTitle)
-		return s.notify(ctx, userID, "文章审核通过", content, model.MessageTypeKnowledgeApproved, "knowledge_article", articleID)
+		return notify(ctx, NewMessageRepo(tx), userID, "文章审核通过", content, model.MessageTypeKnowledgeApproved, "knowledge_article", articleID)
 	}
 	content := fmt.Sprintf("您的文章「%s」已被驳回", articleTitle)
 	if comment != "" {
 		content += "，原因：" + comment
 	}
-	return s.notify(ctx, userID, "文章被驳回", content, model.MessageTypeKnowledgeRejected, "knowledge_article", articleID)
+	return notify(ctx, NewMessageRepo(tx), userID, "文章被驳回", content, model.MessageTypeKnowledgeRejected, "knowledge_article", articleID)
 }
 
 // =============================================================================
@@ -122,7 +95,6 @@ func (s *MessageService) MarkAsRead(ctx context.Context, id int64, userID int64)
 		}
 		return err
 	}
-	s.invalidateUnread(userID)
 	return nil
 }
 
@@ -131,12 +103,7 @@ func (s *MessageService) MarkAsReadAndCount(ctx context.Context, id int64, userI
 	if err := s.MarkAsRead(ctx, id, userID); err != nil {
 		return 0, err
 	}
-	count, err := s.repo.CountUnread(ctx, userID)
-	if err != nil {
-		return 0, err
-	}
-	s.setCachedUnread(userID, count)
-	return count, nil
+	return s.repo.CountUnread(ctx, userID)
 }
 
 // MarkAllRead 将用户所有未读消息标记为已读，返回操作影响的条数。
@@ -144,12 +111,7 @@ func (s *MessageService) MarkAllRead(ctx context.Context, userID int64) (int64, 
 	if userID <= 0 {
 		return 0, errcode.AppError{Code: errcode.ErrParam, Message: "无效的用户 ID"}
 	}
-	affected, err := s.repo.MarkAllRead(ctx, userID)
-	if err != nil {
-		return 0, err
-	}
-	s.invalidateUnread(userID)
-	return affected, nil
+	return s.repo.MarkAllRead(ctx, userID)
 }
 
 // CountUnread 查询指定用户的未读消息数。
@@ -157,50 +119,5 @@ func (s *MessageService) CountUnread(ctx context.Context, userID int64) (int64, 
 	if userID <= 0 {
 		return 0, errcode.AppError{Code: errcode.ErrParam, Message: "无效的用户 ID"}
 	}
-	if count, ok := s.getCachedUnread(userID); ok {
-		return count, nil
-	}
-	count, err := s.repo.CountUnread(ctx, userID)
-	if err != nil {
-		return 0, err
-	}
-	s.setCachedUnread(userID, count)
-	return count, nil
-}
-
-func (s *MessageService) getCachedUnread(userID int64) (int64, bool) {
-	if s.cacheTTL <= 0 {
-		return 0, false
-	}
-	s.unreadMu.RLock()
-	entry, ok := s.unreadCache[userID]
-	s.unreadMu.RUnlock()
-	if !ok || time.Now().After(entry.expiresAt) {
-		if ok {
-			s.invalidateUnread(userID)
-		}
-		return 0, false
-	}
-	return entry.count, true
-}
-
-func (s *MessageService) setCachedUnread(userID int64, count int64) {
-	if s.cacheTTL <= 0 {
-		return
-	}
-	s.unreadMu.Lock()
-	s.unreadCache[userID] = unreadCountCacheEntry{
-		count:     count,
-		expiresAt: time.Now().Add(s.cacheTTL),
-	}
-	s.unreadMu.Unlock()
-}
-
-func (s *MessageService) invalidateUnread(userID int64) {
-	if s.cacheTTL <= 0 {
-		return
-	}
-	s.unreadMu.Lock()
-	delete(s.unreadCache, userID)
-	s.unreadMu.Unlock()
+	return s.repo.CountUnread(ctx, userID)
 }

@@ -1,0 +1,14 @@
+.git
+**/.git
+.env*
+**/.env*
+**/.cognik
+**/node_modules
+**/.next
+**/coverage
+**/test-results
+**/playwright-report
+**/__pycache__
+**/*.pyc
+**/*.exe
+**/*.exe~

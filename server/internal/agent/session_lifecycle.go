@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"cognik/internal/agent/llm"
 )
@@ -26,8 +27,9 @@ type SessionMemoryStore interface {
 
 // SessionMemoryEntry 会话记忆条目。
 type SessionMemoryEntry struct {
-	Key     string
-	Content string
+	Key        string
+	Content    string
+	ModifiedAt time.Time
 }
 
 // NewSessionExtractor 创建会话提取器。

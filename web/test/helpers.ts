@@ -13,10 +13,15 @@ import { expect, type Page } from '@playwright/test';
 export const API_URL = process.env.PLAYWRIGHT_API_URL || 'http://127.0.0.1:8080';
 
 /** 管理员账号凭据 */
-export const ADMIN_CREDS = { username: 'admin', password: 'Admin@123' };
+export const ADMIN_CREDS = {
+  username: process.env.PLAYWRIGHT_ADMIN_USERNAME || 'admin',
+  password: 'Admin@123',
+};
 
 /** 门户用户（报障人）凭据 */
-export const PORTAL_USER_CREDS = { username: 'zhangsan', password: 'User@123' };
+export const PORTAL_USER_CREDS = process.env.PLAYWRIGHT_REPORTER_USERNAME
+  ? { username: process.env.PLAYWRIGHT_REPORTER_USERNAME, password: 'Reporter@123' }
+  : { username: 'zhangsan', password: 'User@123' };
 
 /**
  * 使用指定凭据登录并导航到目标页面。

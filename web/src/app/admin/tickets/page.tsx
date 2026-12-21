@@ -3,7 +3,8 @@ import useSWR from 'swr';
 import { useState } from 'react';
 import { useTranslations, useLocale } from 'next-intl';
 import Link from 'next/link';
-import { listAllTickets, batchDeleteTickets, batchCloseTickets } from '@/lib/api/ticket';
+import { listAllTickets, batchDeleteTickets, batchCloseTickets, TICKET_SOURCE_KNOWLEDGE_REVIEW, TICKET_SOURCE_TURBO } from '@/lib/api/ticket';
+import { Badge } from '@/components/ui/badge';
 import { useBatchSelection } from '@/hooks/useBatchSelection';
 import { DataTable } from '@/components/ui/data-table';
 import { DataTablePagination } from '@/components/ui/data-table-pagination';
@@ -88,8 +89,17 @@ export default function AdminTicketListPage() {
             columns={[
               { id: '_check', meta: { width: '40px' }, header: () => <BatchSelectHeader items={items} selectedIds={batch.selectedIds} onToggleSelect={batch.toggleSelect} onSelectAll={batch.selectAll} />, cell: ({ row }) => <BatchSelectRow row={row.original} selectedIds={batch.selectedIds} onToggleSelect={batch.toggleSelect} /> },
               { accessorKey: 'ticket_no', meta: { width: '120px' }, header: t('ticket.colNo'), cell: ({ row }) => <span className="font-[var(--font-mono)] text-fine">{row.original.ticket_no}</span> },
-              { accessorKey: 'title', header: t('ticket.colTitle'), cell: ({ row }) => <Link href={`/admin/tickets/${row.original.id}`} className="text-[var(--color-accent)]">{row.original.title}</Link> },
-              { accessorKey: 'submitter_name', meta: { width: '88px' }, header: t('ticket.colSubmitter') },
+              { accessorKey: 'title', header: t('ticket.colTitle'), cell: ({ row }) => (
+                <div className="flex flex-wrap items-center gap-2">
+                  <Link href={`/admin/tickets/${row.original.id}`} className="text-[var(--color-accent)]">{row.original.title}</Link>
+                  {row.original.source === TICKET_SOURCE_KNOWLEDGE_REVIEW && (
+                    <Badge variant="info">{t('ticket.knowledgeReview')}</Badge>
+                  )}
+                </div>
+              ) },
+              { accessorKey: 'submitter_name', meta: { width: '88px' }, header: t('ticket.colSubmitter'), cell: ({ row }) => (
+                row.original.source === TICKET_SOURCE_TURBO ? 'Turbo Agent' : row.original.submitter_name
+              ) },
               { accessorKey: 'tags', meta: { width: '120px' }, header: t('ticket.colTags'), cell: ({ row }) => (row.original.tags || []).join(', ') || '-' },
               { accessorKey: 'status', meta: { width: '88px' }, header: () => <TableFilterHeader label={t('ticket.colStatus')} value={status} options={ticketStatusOptions(t)} onChange={(v) => { setStatus(v); setPage(1); }} />, cell: ({ row }) => <StatusBadge type="ticket" status={row.original.status} /> },
               { accessorKey: 'created_at', meta: { width: '120px' }, header: t('ticket.colCreatedAt'), cell: ({ row }) => formatDate(row.original.created_at, locale) },

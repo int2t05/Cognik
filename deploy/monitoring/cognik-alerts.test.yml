@@ -1,0 +1,78 @@
+rule_files:
+  - cognik-alerts.yml
+evaluation_interval: 1m
+tests:
+  - name: 抓取失败持续两分钟后告警并在恢复时解除
+    interval: 1m
+    input_series:
+      - series: 'up{job="cognik",instance="api"}'
+        values: '1 0 0 0 1'
+      - series: 'up{job="other",instance="other"}'
+        values: '0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: CognikTargetDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: CognikTargetDown
+        exp_alerts:
+          - exp_labels: {job: cognik, instance: api}
+            exp_annotations: {summary: "Prometheus 无法抓取 Cognik 实例"}
+      - eval_time: 4m
+        alertname: CognikTargetDown
+        exp_alerts: []
+
+  - name: 业务错误在规则等待期后触发且在窗口清空后解除
+    interval: 1m
+    input_series:
+      - series: 'cognik_operation_errors_total{operation="retrieval",job="cognik",instance="api"}'
+        values: '0+0x9 6+0x10'
+      - series: 'cognik_operation_errors_total{operation="agent_run",job="cognik",instance="api"}'
+        values: '0+0x9 6+0x10'
+      - series: 'cognik_operation_errors_total{operation="indexing_job",job="cognik",instance="api"}'
+        values: '0+0x9 6+0x10'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: CognikRetrievalErrors
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: CognikRetrievalErrors
+        exp_alerts:
+          - exp_labels: {operation: retrieval, job: cognik, instance: api}
+            exp_annotations: {summary: "Cognik 检索持续失败"}
+      - eval_time: 15m
+        alertname: CognikAgentRunErrors
+        exp_alerts:
+          - exp_labels: {operation: agent_run, job: cognik, instance: api}
+            exp_annotations: {summary: "Cognik Agent 生成持续失败"}
+      - eval_time: 15m
+        alertname: CognikIndexingErrors
+        exp_alerts:
+          - exp_labels: {operation: indexing_job, job: cognik, instance: api}
+            exp_annotations: {summary: "Cognik 索引任务持续失败"}
+      - eval_time: 20m
+        alertname: CognikRetrievalErrors
+        exp_alerts: []
+
+  - name: 向量化超时和其他错误分别告警
+    interval: 1m
+    input_series:
+      - series: 'cognik_operation_errors_total{operation="embedding",job="cognik",instance="timeout"}'
+        values: '0+0x9 6+0x10'
+      - series: 'cognik_operation_timeouts_total{operation="embedding",job="cognik",instance="timeout"}'
+        values: '0+0x9 6+0x10'
+      - series: 'cognik_operation_errors_total{operation="embedding",job="cognik",instance="rejected"}'
+        values: '0+0x9 6+0x10'
+      - series: 'cognik_operation_timeouts_total{operation="embedding",job="cognik",instance="rejected"}'
+        values: '0+0x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: CognikEmbeddingTimeouts
+        exp_alerts:
+          - exp_labels: {operation: embedding, job: cognik, instance: timeout}
+            exp_annotations: {summary: "Cognik 向量化请求持续超时"}
+      - eval_time: 15m
+        alertname: CognikEmbeddingErrors
+        exp_alerts:
+          - exp_labels: {operation: embedding, job: cognik, instance: rejected}
+            exp_annotations: {summary: "Cognik 向量化请求持续出错"}

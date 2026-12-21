@@ -134,7 +134,8 @@ func (h *UserHandler) Update(c *gin.Context) {
 		return
 	}
 
-	if svcErr := h.svc.Update(c.Request.Context(), id, req); svcErr != nil {
+	operatorID, _ := getCurrentUserID(c)
+	if svcErr := h.svc.Update(c.Request.Context(), id, operatorID, req); svcErr != nil {
 		handleServiceError(c, svcErr)
 		return
 	}
@@ -170,7 +171,8 @@ func (h *UserHandler) Restore(c *gin.Context) {
 		return
 	}
 
-	if svcErr := h.svc.Restore(c.Request.Context(), id); svcErr != nil {
+	operatorID, _ := getCurrentUserID(c)
+	if svcErr := h.svc.Restore(c.Request.Context(), id, operatorID); svcErr != nil {
 		handleServiceError(c, svcErr)
 		return
 	}
@@ -187,7 +189,8 @@ func (h *UserHandler) BatchDelete(c *gin.Context) {
 		resp.Error(c, errcode.ErrParam, "参数校验失败: "+err.Error())
 		return
 	}
-	deleted, err := h.svc.BatchDelete(c.Request.Context(), req.IDs)
+	operatorID, _ := getCurrentUserID(c)
+	deleted, err := h.svc.BatchDelete(c.Request.Context(), operatorID, req.IDs)
 	if err != nil {
 		handleServiceError(c, err)
 		return

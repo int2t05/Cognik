@@ -4,7 +4,7 @@
 //
 // 文本提取使用 Go 标准库 archive/zip + encoding/xml，
 // 优先按命名空间匹配，命名空间不匹配时回退到标签名正则匹配（兼容非标准生成器）。
-// 图片提取遍历 ZIP 中 word/media/ 前缀的文件，按原始扩展名命名。
+// 正文与图片优先按包内关系定位，不访问外部资源。
 package local
 
 import (
@@ -13,13 +13,14 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
-	"path/filepath"
+	"net/url"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
 )
 
-// ParseDocx 解析 DOCX (OOXML) 文件：提取文本 + 提取 word/media/ 图片。
+// ParseDocx 解析 DOCX 文件的正文与包内图片。
 func ParseDocx(reader io.Reader) (*ParseResult, error) {
 	b, err := io.ReadAll(io.LimitReader(reader, maxDocumentSize))
 	if err != nil {
@@ -29,20 +30,56 @@ func ParseDocx(reader io.Reader) (*ParseResult, error) {
 		return nil, fmt.Errorf("DOCX 超过大小上限 %dMB", maxDocumentSize/(1024*1024))
 	}
 
-	zipReader, err := zip.NewReader(bytes.NewReader(b), int64(len(b)))
+	return ParseDocxAt(bytes.NewReader(b), int64(len(b)))
+}
+
+// ParseDocxAt 直接读取 ZIP，限制正文和媒体的解压总量。
+func ParseDocxAt(reader io.ReaderAt, size int64) (*ParseResult, error) {
+	zipReader, err := zip.NewReader(reader, size)
 	if err != nil {
 		return nil, fmt.Errorf("打开 DOCX ZIP 失败: %w", err)
 	}
-
-	text, err := extractDocxTextFromZip(zipReader)
+	parts, err := docxParts(zipReader)
 	if err != nil {
 		return nil, err
+	}
+	main, err := docxMainPart(parts)
+	if err != nil {
+		return nil, err
+	}
+	media, err := docxMediaParts(parts, main.Name)
+	if err != nil {
+		return nil, err
+	}
+	total := main.UncompressedSize64
+	if total > maxDocumentSize {
+		return nil, fmt.Errorf("DOCX 正文与图片的解压总量超过 %dMB", maxDocumentSize/(1024*1024))
+	}
+	for _, entry := range media {
+		if entry.UncompressedSize64 > uint64(maxDocumentSize)-total {
+			return nil, fmt.Errorf("DOCX 正文与图片的解压总量超过 %dMB", maxDocumentSize/(1024*1024))
+		}
+		total += entry.UncompressedSize64
+	}
+
+	documentXML, err := readDocxPart(main, maxDocumentSize)
+	if err != nil {
+		return nil, fmt.Errorf("读取 DOCX 主正文失败: %w", err)
+	}
+	text, err := extractDocxText(documentXML)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(text) == "" {
+		text = extractDocxTextRegex(documentXML)
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil, fmt.Errorf("DOCX 主正文为空")
 	}
 
 	result := &ParseResult{Markdown: text}
 
-	// 图片提取
-	imgEntries := extractDocxImages(zipReader)
+	imgEntries := extractDocxImages(media)
 	if len(imgEntries) > 0 {
 		images := make(map[string][]byte, len(imgEntries))
 		var refs strings.Builder
@@ -59,78 +96,171 @@ func ParseDocx(reader io.Reader) (*ParseResult, error) {
 	return result, nil
 }
 
-// extractDocxTextFromZip 从 ZIP 中定位 word/document.xml 并提取文本。
-func extractDocxTextFromZip(zipReader *zip.Reader) (string, error) {
-	var documentXML []byte
-	for _, f := range zipReader.File {
-		if f.Name == "word/document.xml" {
-			rc, err := f.Open()
-			if err != nil {
-				return "", fmt.Errorf("打开 DOCX document.xml 失败: %w", err)
-			}
-			documentXML, err = io.ReadAll(rc)
-			rc.Close()
-			if err != nil {
-				return "", fmt.Errorf("读取 DOCX document.xml 失败: %w", err)
-			}
-			break
-		}
-	}
+const (
+	docxRelationshipNS   = "http://schemas.openxmlformats.org/package/2006/relationships"
+	docxTransitionalRel  = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+	docxStrictRel        = "http://purl.oclc.org/ooxml/officeDocument/relationships/"
+	docxTransitionalNS   = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+	docxStrictNS         = "http://purl.oclc.org/ooxml/wordprocessingml/main"
+	maxDocxRelationships = 1 << 20
+)
 
-	if documentXML == nil {
-		return "", fmt.Errorf("DOCX 中未找到 word/document.xml")
-	}
-
-	// 先尝试结构化解析（标准 OOXML 命名空间）
-	text, err := extractDocxText(documentXML)
-	if err != nil {
-		return "", err
-	}
-
-	// 结构化解析为空时，回退到正则提取（兼容非标准命名空间的生成器）
-	if strings.TrimSpace(text) == "" {
-		text = extractDocxTextRegex(documentXML)
-	}
-
-	if strings.TrimSpace(text) == "" {
-		return "", fmt.Errorf("DOCX 内容为空（可能使用了不支持的命名空间或格式）")
-	}
-
-	return text, nil
+type docxRelationship struct {
+	Type   string `xml:"Type,attr"`
+	Target string `xml:"Target,attr"`
+	Mode   string `xml:"TargetMode,attr"`
 }
 
-// extractDocxImages 遍历 ZIP 中 word/media/ 前缀的文件，提取图片字节。
-//
-// 返回有序的图片列表，命名 img{N}.{ext}（按原始扩展名）。
-func extractDocxImages(zipReader *zip.Reader) []imageEntry {
-	var mediaNames []string
-	for _, f := range zipReader.File {
-		if strings.HasPrefix(f.Name, "word/media/") && !f.FileInfo().IsDir() {
-			mediaNames = append(mediaNames, f.Name)
+// docxParts 建立包内名称索引并拒绝大小写不同的重复部件。
+func docxParts(zipReader *zip.Reader) (map[string]*zip.File, error) {
+	parts := make(map[string]*zip.File, len(zipReader.File))
+	for _, entry := range zipReader.File {
+		if entry.FileInfo().IsDir() {
+			continue
+		}
+		key := strings.ToLower(entry.Name)
+		if _, exists := parts[key]; exists {
+			return nil, fmt.Errorf("DOCX 存在重复部件名称")
+		}
+		parts[key] = entry
+	}
+	return parts, nil
+}
+
+// docxMainPart 使用包级关系定位唯一主正文，兼容缺少关系表的旧包。
+func docxMainPart(parts map[string]*zip.File) (*zip.File, error) {
+	root := parts["_rels/.rels"]
+	if root == nil {
+		if main := parts["word/document.xml"]; main != nil {
+			return main, nil
+		}
+		return nil, fmt.Errorf("DOCX 缺少正文关系")
+	}
+	relationships, err := readDocxRelationships(root)
+	if err != nil {
+		return nil, err
+	}
+	var main *zip.File
+	for _, rel := range relationships {
+		if rel.Type != docxTransitionalRel+"officeDocument" && rel.Type != docxStrictRel+"officeDocument" {
+			continue
+		}
+		if main != nil {
+			return nil, fmt.Errorf("DOCX 存在多个主正文关系")
+		}
+		main = resolveDocxTarget(parts, "", rel)
+		if main == nil {
+			return nil, fmt.Errorf("DOCX 主正文关系未指向有效的包内文件")
 		}
 	}
-	if len(mediaNames) == 0 {
+	if main == nil {
+		return nil, fmt.Errorf("DOCX 缺少主正文关系")
+	}
+	return main, nil
+}
+
+// docxMediaParts 收集历史媒体目录与正文显式引用的包内图片。
+func docxMediaParts(parts map[string]*zip.File, main string) ([]*zip.File, error) {
+	media := make(map[string]*zip.File)
+	for name, entry := range parts {
+		if strings.HasPrefix(name, "word/media/") && entry.Name != main {
+			media[name] = entry
+		}
+	}
+	relName := path.Join(path.Dir(main), "_rels", path.Base(main)+".rels")
+	if part := parts[strings.ToLower(relName)]; part != nil {
+		relationships, err := readDocxRelationships(part)
+		if err != nil {
+			return nil, err
+		}
+		for _, rel := range relationships {
+			if rel.Type == docxTransitionalRel+"image" || rel.Type == docxStrictRel+"image" {
+				if image := resolveDocxTarget(parts, main, rel); image != nil && image.Name != main {
+					media[strings.ToLower(image.Name)] = image
+				}
+			}
+		}
+	}
+	result := make([]*zip.File, 0, len(media))
+	for _, entry := range media {
+		result = append(result, entry)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
+	return result, nil
+}
+
+// resolveDocxTarget 解析内部部件相对路径，并限制目标在 ZIP 内。
+func resolveDocxTarget(parts map[string]*zip.File, source string, rel docxRelationship) *zip.File {
+	if rel.Mode != "" && rel.Mode != "Internal" {
 		return nil
 	}
-	// 排序保证命名稳定
-	sort.Strings(mediaNames)
+	target, err := url.Parse(rel.Target)
+	if err != nil || target.IsAbs() || target.Host != "" || target.Opaque != "" ||
+		target.ForceQuery || target.RawQuery != "" || strings.Contains(rel.Target, "#") ||
+		strings.ContainsAny(target.Path, "\\\x00") || target.Path == "" || strings.HasSuffix(target.Path, "/") {
+		return nil
+	}
+	encoded := target.EscapedPath()
+	if strings.Contains(strings.ToLower(encoded), "%2f") {
+		return nil
+	}
+	base := path.Dir(source)
+	if strings.HasPrefix(encoded, "/") {
+		base, encoded = "", strings.TrimPrefix(encoded, "/")
+	}
+	name := path.Join(base, encoded)
+	decoded, err := url.PathUnescape(name)
+	if err != nil || decoded == "." || decoded == ".." || strings.HasPrefix(decoded, "../") ||
+		strings.HasPrefix(decoded, "/") || path.Clean(decoded) != decoded {
+		return nil
+	}
+	if entry := parts[strings.ToLower(name)]; entry != nil {
+		return entry
+	}
+	return parts[strings.ToLower(decoded)]
+}
 
+func readDocxRelationships(part *zip.File) ([]docxRelationship, error) {
+	contents, err := readDocxPart(part, maxDocxRelationships)
+	if err != nil {
+		return nil, fmt.Errorf("读取 DOCX 关系表失败: %w", err)
+	}
+	var parsed struct {
+		XMLName xml.Name           `xml:"Relationships"`
+		Items   []docxRelationship `xml:"Relationship"`
+	}
+	if err := xml.Unmarshal(contents, &parsed); err != nil || parsed.XMLName.Space != docxRelationshipNS {
+		return nil, fmt.Errorf("DOCX 关系表格式无效")
+	}
+	return parsed.Items, nil
+}
+
+// readDocxPart 同时约束 ZIP 声明的大小和实际读取量。
+func readDocxPart(part *zip.File, limit int64) ([]byte, error) {
+	if part.UncompressedSize64 > uint64(limit) {
+		return nil, fmt.Errorf("部件解压量超过上限")
+	}
+	reader, err := part.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("部件解压量超过上限")
+	}
+	return data, err
+}
+
+// extractDocxImages 按已排序的包内路径生成稳定的图片名称。
+func extractDocxImages(media []*zip.File) []imageEntry {
 	var entries []imageEntry
-	for i, name := range mediaNames {
-		f := findZipFile(zipReader, name)
-		if f == nil {
-			continue
-		}
-		rc, err := f.Open()
-		if err != nil {
-			continue
-		}
-		data, err := io.ReadAll(rc)
-		rc.Close()
+	for i, f := range media {
+		data, err := readDocxPart(f, int64(f.UncompressedSize64))
 		if err != nil || len(data) == 0 {
 			continue
 		}
-		ext := strings.TrimPrefix(filepath.Ext(name), ".")
+		ext := strings.TrimPrefix(path.Ext(f.Name), ".")
 		if ext == "" {
 			ext = "png"
 		}
@@ -193,7 +323,8 @@ type docxTableCell struct {
 // extractDocxText 从 DOCX XML 中提取文本（结构化解析）。
 func extractDocxText(xmlData []byte) (string, error) {
 	var doc docxDocument
-	if err := xml.Unmarshal(xmlData, &doc); err != nil {
+	reader := docxNamespaceReader{xml.NewDecoder(bytes.NewReader(xmlData))}
+	if err := xml.NewTokenDecoder(reader).Decode(&doc); err != nil {
 		return "", fmt.Errorf("解析 DOCX XML 失败: %w", err)
 	}
 
@@ -228,6 +359,26 @@ func extractDocxText(xmlData []byte) (string, error) {
 	}
 
 	return strings.TrimSpace(buf.String()), nil
+}
+
+// docxNamespaceReader 将 Strict 正文令牌映射到同一结构化提取路径。
+type docxNamespaceReader struct{ *xml.Decoder }
+
+func (r docxNamespaceReader) Token() (xml.Token, error) {
+	token, err := r.Decoder.Token()
+	switch tag := token.(type) {
+	case xml.StartElement:
+		if tag.Name.Space == docxStrictNS {
+			tag.Name.Space = docxTransitionalNS
+			token = tag
+		}
+	case xml.EndElement:
+		if tag.Name.Space == docxStrictNS {
+			tag.Name.Space = docxTransitionalNS
+			token = tag
+		}
+	}
+	return token, err
 }
 
 // extractParagraphText 从段落中提取文本（含 tab/br 语义标记）。

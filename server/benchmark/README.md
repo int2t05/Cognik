@@ -15,7 +15,7 @@
 | 评估对象 | 向量检索(DashScope) + BM25(gse) + RRF 混合融合 |
 | 数据集 | BEIR SciFact 官方(5183 文档 + 300 test 查询 + 339 条相关性标注) |
 | 指标 | Recall@5, Recall@10, MRR, nDCG@10(二值相关性) |
-| 依赖 | PostgreSQL + pgvector(cognik_test DB)+ DashScope embedding(.env) |
+| 依赖 | PostgreSQL + pgvector(cognik_benchmark DB)+ DashScope embedding(.env) |
 
 ### 核心术语
 
@@ -34,11 +34,15 @@
 
 ```
 server/benchmark/
-├── README.md                  # 本文档(脚本流水线说明)
-└── scifact/
-    ├── dataset.go             # BEIR SciFact 下载 + 解析
-    ├── metrics.go             # Recall@k / MRR / nDCG@10 纯函数
-    └── benchmark_test.go       # 全量评估测试(种子→向量化→检索→报告)
+├── README.md                  # 本文档(评估说明与结果)
+├── scifact/
+│   ├── dataset.go             # BEIR SciFact 下载 + 解析(缓存到 benchmark/.cache/scifact)
+│   ├── metrics.go             # Recall@k / MRR / nDCG@10 纯函数
+│   ├── benchmark_test.go      # 全量评估测试(种子→向量化→检索→报告)
+│   └── rerank_policy_test.go  # 重排策略与正文去重开销对照
+└── kb/
+    ├── recall_test.go         # 运维手册与独立业务语料召回评测(使用仓库 test/docs)
+    └── independent_test.go    # 独立业务政策页面样本
 ```
 
 ---
@@ -56,7 +60,7 @@ flowchart TD
         KB --> EMB["串行向量化(embedder.Embed + ReplaceVectors)"]
     end
     subgraph 索引["索引构建"]
-        EMB --> BM25["RebuildBM25ForKB(gse 分词)"]
+        EMB --> BM25["装载已发布分块并构建 BM25"]
         BM25 --> VEC["VectorRetriever(pgvector)"]
     end
     subgraph 评估["检索评估"]
@@ -68,7 +72,7 @@ flowchart TD
 
 ### 3.1 数据加载(dataset.go)
 
-- 首次运行从 BEIR 官方下载 SciFact zip,缓存到 `benchmark/.cache/scifact/`(git-ignored)
+- 首次运行从 BEIR 官方下载 SciFact zip,缓存到测试包目录下的 `benchmark/.cache/scifact/`（即 `server/benchmark/scifact/benchmark/.cache/scifact/`，git-ignored）
 - 解析三类文件:
   - `corpus.jsonl` — 5183 篇文档(`_id` / `title` / `text`)
   - `queries.jsonl` — 1109 条查询,过滤出 300 条 test 查询(有 qrels 标注的)
@@ -82,7 +86,7 @@ flowchart TD
 
 ### 3.3 索引构建(benchmark_test.go Phase 5)
 
-- `RebuildBM25ForKB`:从 pgvector 读 chunks + 构建 gse 倒排索引
+- `PublishedBM25Documents` 读取分块，`BuildIndex` 构建倒排索引
 - `VectorRetriever`:封装 embedder + pgvector store,查询时 query→embedding→cosine 检索
 
 ### 3.4 检索评估(benchmark_test.go Phase 6-7)
@@ -104,13 +108,15 @@ flowchart TD
 ### 4.1 前置依赖
 
 ```bash
-# 1. PostgreSQL + pgvector(cognik_test DB)
+# 1. PostgreSQL + pgvector(cognik_benchmark DB)
 make dev-db                    # 启动 Docker PostgreSQL
-docker exec cognik-postgres psql -U cognik -c "CREATE DATABASE cognik_test OWNER cognik"
+docker exec cognik-postgres psql -U cognik -c "CREATE DATABASE cognik_benchmark OWNER cognik"
 
 # 2. .env 含 DashScope embedding 配置
 # COGNIK_EMBEDDING_BASE_URL / COGNIK_EMBEDDING_API_KEY / COGNIK_EMBEDDING_MODEL
 ```
+
+每次运行创建一座独立知识库，测试结束时按 ID 清理本次创建的文章和分块。
 
 ### 4.2 运行
 
@@ -124,7 +130,7 @@ cd server && go test ./benchmark/scifact/... -v -tags=integration -run Benchmark
 
 ### 4.3 缓存
 
-首次运行自动下载 SciFact 到 `benchmark/.cache/scifact/`(2.8MB,git-ignored)。后续运行复用,不重复下载。
+首次运行自动下载 SciFact 到测试包目录下的 `benchmark/.cache/scifact/`（`server/benchmark/scifact/benchmark/.cache/scifact/`，git-ignored），后续运行复用缓存。
 
 ---
 
@@ -144,7 +150,7 @@ hybrid   0.7552   0.8298    0.6319  0.6754
 
 | 发现 | 说明 |
 |------|------|
-| 混合检索全面最优 | Recall@10 = 0.830,优于向量(0.757)和 BM25(0.772) |
+| 混合检索覆盖率最高 | 混合的 Recall@10 为 0.830，BM25 的 MRR 为 0.633，略高于混合的 0.632 |
 | BM25 略优于向量 | 科学文献场景关键词精确匹配强;DashScope 通用嵌入非领域专用 |
 | RRF 融合有效 | 两路互补,Recall@10 提升 6 个百分点(0.772→0.830) |
 | nDCG 与官方持平 | 混合 nDCG@10 = 0.675,接近 BEIR 官方 BM25 基线 ~0.678 |
@@ -159,6 +165,26 @@ hybrid   0.7552   0.8298    0.6319  0.6754
 | Cognik 混合 | 0.675 | 本测试(BM25 + DashScope 向量 + RRF k=30) |
 
 差异分析:Cognik BM25 略低于官方(0.663 vs 0.678),可能因 gse 分词器对英文学术文本不如 BM25 原生实现。混合检索补齐了这一差距。
+
+### 5.4 产品检索验收
+
+SciFact 结果只覆盖英文科学文献的召回与排序。产品验收需要带版本和权限标注的实际知识库样本，覆盖精确编号或术语、语义改写、多段证据、失效版本和库内无答案。每条查询标注可访问的相关文档和回答所需的证据。
+
+用同一批查询比较 BM25、向量、混合和混合加重排。记录 Recall@10、首条相关结果排名、无答案误判充分的比例，以及各阶段和端到端的 p50、p95 延迟。冷启动、索引已加载和缓存命中分别记录。重排阈值用校准集设置，再在独立测试集验收。
+
+仓库运维手册的小样本评测位于 `benchmark/kb`。它比较中文问题的证据召回，包含语义改写、双文档证据和库内无答案。从 `server/` 目录运行前，将 `TEST_KB_EMBED_MODEL` 指向本地 BGE-small-zh-v1.5 目录，将 `TEST_RERANK_MODEL` 指向要验证的本地重排模型目录，两者均使用绝对路径。Python 环境需安装 `sentence-transformers`，可用 `TEST_RERANK_PYTHON` 指定解释器。向量路径使用精确余弦排序，RRF 和重排调用应用代码。
+
+```text
+go test -tags=integration ./benchmark/kb -run '^TestOperationalRecall$' -v -count=1 -timeout 5m
+```
+
+### 5.5 独立业务语料
+
+`TestIndependentRecall` 使用 8 份虚构业务手册的 32 个独立政策页面，包含 12 条有答案问题和 4 条无答案问题。分块、分词、向量、融合及重排都沿用运维样本的评测入口。复测时保持同一向量模型与 CPU 线程数，只切换 `TEST_RERANK_MODEL`。结果分别报告证据 Recall@5、Recall@10、MRR@10、无答案误判充分的数量和重排耗时。
+
+```text
+go test -tags=integration ./benchmark/kb -run '^TestIndependentRecall$' -v -count=1 -timeout 5m
+```
 
 ---
 
@@ -177,10 +203,11 @@ hybrid   0.7552   0.8298    0.6319  0.6754
 - `rag.HybridFuse` — RRF 融合
 - `rag.VectorRetriever.RetrieveFiltered` — 向量检索
 - `rag.BM25Retriever.RetrieveFiltered` — BM25 检索
-- `knowledge.RebuildBM25ForKB` — BM25 索引构建
+- `rag.BM25Retriever.BuildIndex` — BM25 索引构建
 - `adapter.PgvectorStore.ReplaceVectors` — 向量写入(含 embedding)
 
 ### 7.2 关联文档
 
-- [TECH.md](../docs/TECH.md) §2.2 RAG 引擎、§4.2 pgvector 配置
-- [retrieval-crag-flow.md](../docs/FLOW/chat/retrieval-crag-flow.md) — 检索管道 + CRAG 评估
+- [TECH.md](../../docs/TECH.md#检索与索引) — 系统架构与检索组件
+- [FLOW.md](../../docs/FLOW.md#检索与充分性评估) — 检索管道 + CRAG 评估
+- [ADR 0002](../../docs/adr/0002-text-retrieval.md) — 纯文本检索设计与验收目标

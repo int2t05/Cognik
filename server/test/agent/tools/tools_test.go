@@ -402,26 +402,14 @@ func TestMkdir_PathTraversalBlocked(t *testing.T) {
 	}
 }
 
-// --- build（沙箱目录确保）---
-
-// TestBuild_CreatesSandboxIfMissing 验证 Build 自动创建不存在的沙箱工作目录。
-// 修复缺陷：全新部署下 workDir 缺失，首次 bash/list_dir 调用直接失败。
-func TestBuild_CreatesSandboxIfMissing(t *testing.T) {
-	root := t.TempDir()
-	sandbox := filepath.Join(root, "nested", "agent-workspace")
-	if _, err := os.Stat(sandbox); !os.IsNotExist(err) {
-		t.Fatalf("前置条件失败：沙箱目录不应存在, got %v", err)
-	}
-
-	tools, err := agenttools.Build(agenttools.Deps{WorkDir: sandbox, Timeout: time.Second, MaxBytes: 1024})
-	if err != nil {
-		t.Fatalf("Build 失败: %v", err)
-	}
-	if len(tools) == 0 {
-		t.Fatal("Build 应返回工具集")
-	}
-	info, err := os.Stat(sandbox)
-	if err != nil || !info.IsDir() {
-		t.Errorf("Build 应自动创建沙箱目录 %s, stat err=%v", sandbox, err)
+// TestBuildPortalTools 验证门户仅注册已注入且受业务边界约束的工具。
+func TestBuildPortalTools(t *testing.T) {
+	tools := agenttools.Build(agenttools.Deps{
+		Timeout:     time.Second,
+		MaxBytes:    1024,
+		MemoryStore: agenttools.NewFileMemoryStore(t.TempDir(), 100),
+	})
+	if len(tools) != 1 || tools[0].Info().Name != "memory" {
+		t.Fatalf("门户应只注册已注入的记忆工具，实际数量 %d", len(tools))
 	}
 }

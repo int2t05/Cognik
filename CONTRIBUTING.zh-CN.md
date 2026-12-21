@@ -10,8 +10,8 @@
 git clone https://github.com/int2t05/Cognik.git
 cd Cognik
 
-# 启动依赖服务
-docker compose up -d postgres minio
+# 启动依赖服务（PostgreSQL + pgvector）
+docker compose -f deploy/docker-compose.yml up -d postgres
 
 # 后端
 cd server
@@ -32,8 +32,8 @@ npm run dev
 - **TypeScript**：遵循项目 ESLint 配置（`npm run lint`）
 - **注释**：中文注释，解释"为什么这样做"而非重复代码逻辑
 - **架构**：Handler → Service → Repository 三层分离，不允许跨层调用
-- **API**：变更接口时同步更新 `docs/API/` 文档
-- **文档**：代码变更后同步更新对应 `docs/` 文档，保持 doc/impl 一致
+- **API**：变更接口时同步更新 `docs/API.md` 文档
+- **文档**：代码变更后同步更新 `docs/TECH.md`、`docs/FLOW.md`、`docs/API.md` 或对应 `docs/adr/` 记录，保持 doc/impl 一致
 
 ## 提交规范
 
@@ -47,6 +47,10 @@ test: 添加申告状态机测试
 ```
 
 ## 测试
+
+Go 集成测试会清理测试表。请先准备专用的 PostgreSQL + pgvector 测试库。业务域和 RAG 处理器测试默认连接 `127.0.0.1:5432/cognik_test`，可通过 `TEST_DB_HOST`、`TEST_DB_PORT`、`TEST_DB_USER`、`TEST_DB_PASSWORD`、`TEST_DB_NAME` 和 `TEST_DB_SSLMODE` 覆盖。API 集成测试用 `COGNIK_API_TEST_DB` 指定测试库。共用同一个库时通过 `-p 1` 串行运行。
+
+Go 进程级端到端测试使用独立的 `127.0.0.1:5432/cognik_e2e`，首次启动通过正式迁移和种子数据初始化。认证用例可用 `go test -tags=e2e ./test/e2e -run '^TestE2E_Auth_'` 单独运行。
 
 ```bash
 # Go 集成测试（需 PostgreSQL + pgvector）

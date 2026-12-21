@@ -12,6 +12,9 @@ export type MessagePart =
 /** 消息状态。 */
 export type MessageStatus = 'idle' | 'streaming' | 'done' | 'error' | 'cancelled'
 
+/** 用户对已保存回答的反馈。 */
+export type Feedback = 0 | 1 | 2
+
 /** 聊天消息。 */
 export interface ChatMessage {
   id: string
@@ -19,6 +22,8 @@ export interface ChatMessage {
   parts: MessagePart[]
   status: MessageStatus
   error?: string
+  messageId?: number
+  feedback?: Feedback
 }
 
 /** 会话流状态。 */
@@ -36,6 +41,8 @@ export interface SSEEvent {
   id?: string
   label?: string
   task_id?: string
+  message_id?: number
+  snapshot?: ThreadMessage
   error?: string
   metadata?: {
     answer?: string
@@ -45,6 +52,7 @@ export interface SSEEvent {
 
 /** 对话线程。 */
 export interface Thread {
+  library_id?: number
   id: number
   title: string
 }
@@ -52,6 +60,15 @@ export interface Thread {
 /** 线程详情（含消息）。 */
 export interface ThreadDetail extends Thread {
   messages: ThreadMessage[]
+  model_usage?: {
+    calls: number
+    reported_calls: number
+    input_tokens: number
+    output_tokens: number
+    cache_reported_calls: number
+    cached_input_tokens: number
+    uncached_input_tokens: number
+  }
 }
 
 /** 线程消息（parts 为 JSON 字符串）。 */
@@ -62,4 +79,6 @@ export interface ThreadMessage {
   status: string
   error: string
   created_at: string
+  feedback?: Feedback
+  last_seq?: number
 }

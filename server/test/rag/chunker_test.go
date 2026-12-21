@@ -8,6 +8,8 @@ import (
 	"unicode/utf8"
 
 	"cognik/internal/rag"
+
+	"github.com/stretchr/testify/require"
 )
 
 // --- 基础分块 ---
@@ -25,12 +27,17 @@ func TestChunker_ShortTextSingleChunk(t *testing.T) {
 	}
 }
 
+func TestChunker_PreservesShortArticle(t *testing.T) {
+	text := "# 如何核验？\n\n编号：ＡＢＣ\n\n\n请核对，勿替换。"
+	c := rag.NewChunker(utf8.RuneCountInString(text), 0)
+	require.Equal(t, []string{text}, c.Split(text))
+	require.Greater(t, len(c.Split(text+strings.Repeat("附录", 40))), 1)
+}
+
 func TestChunker_EmptyText(t *testing.T) {
 	c := rag.NewChunker(100, 10)
-	chunks := c.Split("")
-	if chunks != nil {
-		t.Errorf("空文本应返回 nil，得到 %d 条", len(chunks))
-	}
+	require.Empty(t, c.Split(""))
+	require.Empty(t, c.Split(" \r\n\t"))
 }
 
 func TestChunker_LongTextMultipleChunks(t *testing.T) {
@@ -59,6 +66,9 @@ func TestChunker_SplitsByHeadings(t *testing.T) {
 	chunks := c.Split(text)
 	if len(chunks) < 2 {
 		t.Fatalf("应按标题切分为多个 chunk，得到 %d", len(chunks))
+	}
+	for _, chunk := range chunks {
+		require.NotEmpty(t, strings.TrimSpace(chunk))
 	}
 
 	// 验证不同 section 的内容不被混合到同一 chunk
@@ -118,6 +128,41 @@ func TestChunker_HeadingLevelHierarchy(t *testing.T) {
 }
 
 // --- 代码块保留 ---
+
+func TestChunker_FencedCommentsRemainInTheirSection(t *testing.T) {
+	for _, fixture := range []struct{ opening, middle, closing string }{
+		{"````bash", "```", "````"},
+		{"~~~sh", "```", "~~~"},
+	} {
+		code := fixture.opening + "\n# 第一行注释\n\n\n\techo Ａ：１\n" + fixture.middle + "\n# 仍是注释\n" + fixture.closing
+		text := "# 操作手册\n\n## 核对命令\n\n" + code + "\n\n## 操作结束\n\n" + strings.Repeat("此处是后续说明。\n", 20)
+		chunks := rag.NewChunker(100, 0).Split(text)
+		require.Greater(t, len(chunks), 1)
+		for _, chunk := range chunks {
+			if strings.Contains(chunk, "echo") {
+				require.Contains(t, chunk, "## 核对命令")
+				require.Contains(t, chunk, code)
+				require.NotContains(t, chunk, "## 操作结束")
+			}
+		}
+		require.Contains(t, strings.Join(chunks, "\n"), code)
+	}
+}
+
+func TestChunker_SkippedHeadingLevelsAndBareHashes(t *testing.T) {
+	text := "# 根章节\n\n#### 已结束的深层章节\n这是深层内容。\n\n### 新章节\n###\n正文标记。"
+	chunks := rag.NewChunker(40, 0).Split(text)
+	require.Greater(t, len(chunks), 1)
+	for _, chunk := range chunks {
+		if strings.Contains(chunk, "正文标记") {
+			require.Contains(t, chunk, "# 根章节")
+			require.Contains(t, chunk, "### 新章节\n###\n正文标记")
+			require.NotContains(t, chunk, "已结束的深层章节")
+			return
+		}
+	}
+	t.Fatal("未保留新章节的正文")
+}
 
 func TestChunker_PreservesCodeBlockIndentation(t *testing.T) {
 	c := rag.NewChunker(1000, 0)

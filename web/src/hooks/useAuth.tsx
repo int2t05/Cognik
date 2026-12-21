@@ -7,10 +7,11 @@ import {
   useState,
   useCallback,
   useEffect,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
 import { setTokenGetter } from '@/lib/api/client';
-import { readAuth, writeAuth } from '@/lib/token-store';
+import { currentAccessToken, readAuth, writeAuth } from '@/lib/token-store';
 import type { StoredAuth } from '@/lib/token-store';
 
 interface User {
@@ -43,7 +44,7 @@ interface AuthState {
 
 interface AuthContextValue extends AuthState {
   login: (token: string, refreshToken: string, user: User, roles: string[], permissions: string[], menus: Menu[]) => void;
-  logout: () => void;
+  clearSession: () => void;
   hasPermission: (perm: string) => boolean;
   setTokens: (accessToken: string, refreshToken: string) => void;
 }
@@ -56,12 +57,17 @@ const EMPTY_AUTH: AuthState = {
   roles: [], permissions: [], menus: [], isLoggedIn: false,
 };
 
+// 服务端和水合首帧使用空状态，浏览器接管后读取本地会话。
+const subscribeHydration = () => () => {};
+const clientSnapshot = () => true;
+const serverSnapshot = () => false;
+
 function loadAuthState(): AuthState {
   const stored = readAuth();
   if (stored) {
     return { ...stored, menus: (stored.menus || []) as Menu[], isLoggedIn: !!stored.token };
   }
-  return { token: null, refreshToken: null, user: null, roles: [], permissions: [], menus: [], isLoggedIn: false };
+  return EMPTY_AUTH;
 }
 
 function persistAuth(state: AuthState) {
@@ -69,22 +75,15 @@ function persistAuth(state: AuthState) {
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  // 初始空状态：SSR 与 hydration 首帧一致，避免 localStorage 读取导致水合不匹配
-  const [state, setState] = useState<AuthState>(EMPTY_AUTH);
-
-  // hydration 后从 localStorage 加载认证状态，同步 token getter
-  useEffect(() => {
-    const stored = loadAuthState();
-    setTokenGetter(() => stored.token);
-    if (stored.isLoggedIn) {
-      setState(stored);
-    }
-  }, []);
+  const hydrated = useSyncExternalStore(subscribeHydration, clientSnapshot, serverSnapshot);
+  const [session, setSession] = useState<AuthState | null>(null);
+  const state = session ?? (hydrated ? loadAuthState() : EMPTY_AUTH);
 
   // 同步 token/refreshToken 到 cookie（供 middleware 读取）
   useEffect(() => {
+    if (!hydrated) return;
     if (state.token) {
-      document.cookie = `access_token=${state.token}; path=/; SameSite=Lax; max-age=604800`;
+      document.cookie = `access_token=${currentAccessToken(state.token, state.refreshToken)}; path=/; SameSite=Lax; max-age=604800`;
       if (state.refreshToken) {
         document.cookie = `refresh_token=${state.refreshToken}; path=/; SameSite=Lax; max-age=604800`;
       }
@@ -92,7 +91,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       document.cookie = 'access_token=; path=/; SameSite=Lax; max-age=0';
       document.cookie = 'refresh_token=; path=/; SameSite=Lax; max-age=0';
     }
-  }, [state.token, state.refreshToken]);
+  }, [hydrated, state.token, state.refreshToken]);
 
   const login = useCallback(
     (token: string, refreshToken: string, user: User, roles: string[], permissions: string[], menus: Menu[]) => {
@@ -100,31 +99,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // 同步写 cookie——router.push 触发中间件校验时必须能读到 token
       document.cookie = `access_token=${token}; path=/; SameSite=Lax; max-age=604800`;
       document.cookie = `refresh_token=${refreshToken}; path=/; SameSite=Lax; max-age=604800`;
-      setTokenGetter(() => token);
-      setState(newState);
+      setTokenGetter(() => currentAccessToken(token, refreshToken));
+      setSession(newState);
       persistAuth(newState);
     },
     []
   );
 
-  const logout = useCallback(() => {
+  const clearSession = useCallback(() => {
     document.cookie = 'access_token=; path=/; SameSite=Lax; max-age=0';
     document.cookie = 'refresh_token=; path=/; SameSite=Lax; max-age=0';
     setTokenGetter(() => null);
-    setState(EMPTY_AUTH);
+    setSession(EMPTY_AUTH);
     persistAuth(EMPTY_AUTH);
   }, []);
 
   const setTokens = useCallback(
     (accessToken: string, refreshToken: string) => {
-      setTokenGetter(() => accessToken);
-      setState((prev) => {
-        const next = { ...prev, token: accessToken, refreshToken };
-        persistAuth(next);
-        return next;
-      });
+      document.cookie = `access_token=${accessToken}; path=/; SameSite=Lax; max-age=604800`;
+      setTokenGetter(() => currentAccessToken(accessToken, refreshToken));
+      const next = { ...state, token: accessToken, refreshToken };
+      persistAuth(next);
+      setSession(next);
     },
-    []
+    [state]
   );
 
   const hasPermission = useCallback(
@@ -133,7 +131,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   return (
-    <AuthContext.Provider value={{ ...state, login, logout, hasPermission, setTokens }}>
+    <AuthContext.Provider value={{ ...state, login, clearSession, hasPermission, setTokens }}>
       {children}
     </AuthContext.Provider>
   );
@@ -144,7 +142,7 @@ export function useAuth(): AuthContextValue {
   // 在 SSR 阶段或 AuthProvider 未挂载时返回安全默认值
   if (!ctx) {
     if (typeof window === 'undefined') {
-      return { token: null, refreshToken: null, user: null, roles: [], permissions: [], menus: [], isLoggedIn: false, login: () => {}, logout: () => {}, hasPermission: () => false, setTokens: () => {} };
+      return { token: null, refreshToken: null, user: null, roles: [], permissions: [], menus: [], isLoggedIn: false, login: () => {}, clearSession: () => {}, hasPermission: () => false, setTokens: () => {} };
     }
     throw new Error('useAuth 必须在 AuthProvider 内');
   }

@@ -2,101 +2,36 @@
 
 // Package rag_test 测试文档异步处理管线。
 //
-// 需要在 Docker pgvector 环境中运行：
+// 通过 TEST_DB_* 使用与业务域测试相同的隔离 PostgreSQL / pgvector 环境。
 //
-//	go test ./tests/rag/... -v -tags=integration -run TestProcessor
+//	go test ./test/rag -v -tags=integration -run TestProcessor
 package rag_test
 
 import (
 	"context"
-	"database/sql"
-	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"cognik/internal/infra/adapter"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/parser"
 	"cognik/internal/rag"
 
-	"gorm.io/gorm"
+	"cognik/test/shared/dbutil"
+
+	"github.com/stretchr/testify/require"
 )
 
 // =============================================================================
 // 辅助函数
 // =============================================================================
 
-// ragVectorStoreDSN 返回 pgvector 测试数据库连接字符串。
-func ragVectorStoreDSN() string {
-	host := "localhost"
-	user := "cognik"
-	password := "cognik_dev"
-	dbname := "cognik_test"
-	if env := os.Getenv("DB_HOST"); env != "" {
-		host = env
-	}
-	if env := os.Getenv("DB_USER"); env != "" {
-		user = env
-	}
-	if env := os.Getenv("DB_PASSWORD"); env != "" {
-		password = env
-	}
-	return "postgres://" + user + ":" + password + "@" + host + ":5432/" + dbname + "?sslmode=disable"
-}
-
-// ragMustGormDB 创建测试用 GORM DB。
-func ragMustGormDB(t *testing.T) *gorm.DB {
-	t.Helper()
-	host := "localhost"
-	user := "cognik"
-	password := "cognik_dev"
-	dbname := "cognik_test"
-	if env := os.Getenv("DB_HOST"); env != "" {
-		host = env
-	}
-	if env := os.Getenv("DB_USER"); env != "" {
-		user = env
-	}
-	if env := os.Getenv("DB_PASSWORD"); env != "" {
-		password = env
-	}
-	db, err := database.Init(config.DatabaseConfig{
-		Host: host, Port: 5432, User: user, Password: password, DBName: dbname, SSLMode: "disable",
-	})
-	if err != nil {
-		t.Skipf("跳过集成测试：无法连接数据库 (%v)", err)
-	}
-	return db
-}
-
-// ragMustVectorStore 创建测试用 VectorStore。
+// ragMustVectorStore 使用共享测试迁移，保留同库中其他套件的表结构。
 func ragMustVectorStore(t *testing.T) adapter.VectorStore {
 	t.Helper()
-	db := ragMustGormDB(t)
-	store, err := adapter.NewPgvectorStore(db)
-	if err != nil {
-		t.Skipf("跳过集成测试：无法连接 pgvector (%v)", err)
-	}
-	// 确保 knowledge_chunks 含 kb_id、chunk_index、embedding 列
-	rawDB, err := sql.Open("pgx", ragVectorStoreDSN())
-	if err == nil {
-		defer rawDB.Close()
-		rawDB.Exec(`DROP TABLE IF EXISTS knowledge_chunks`)
-		rawDB.Exec(`CREATE TABLE IF NOT EXISTS knowledge_chunks (
-			id BIGSERIAL PRIMARY KEY,
-			article_id BIGINT NOT NULL,
-			kb_id BIGINT NOT NULL DEFAULT 0,
-			content TEXT NOT NULL,
-			chunk_index INTEGER NOT NULL DEFAULT 0,
-			embedding_model VARCHAR(128) NOT NULL DEFAULT '',
-			vector_dimension INTEGER NOT NULL DEFAULT 0,
-			chunk_hash VARCHAR(64) NOT NULL DEFAULT '',
-			embedding halfvec(1024),
-			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-		)`)
-	}
+	store, err := adapter.NewPgvectorStore(dbutil.Open(t))
+	require.NoError(t, err)
 	return store
 }
 
@@ -111,7 +46,7 @@ func TestProcessor_SingleDocument(t *testing.T) {
 
 	p := parser.NewParser()
 	chunker := rag.NewChunker(1000, 200)
-	emb := rag.NewEmbedder(&mockEmbeddingClient{dimension: 1024}, 20)
+	emb := rag.NewEmbedder(&mockEmbeddingClient{dimension: 1536}, 20)
 
 	proc := rag.NewProcessor(p, chunker, emb, store, nil, 2)
 
@@ -158,7 +93,7 @@ func TestProcessor_MultipleDocuments(t *testing.T) {
 
 	p := parser.NewParser()
 	chunker := rag.NewChunker(500, 100)
-	emb := rag.NewEmbedder(&mockEmbeddingClient{dimension: 1024}, 20)
+	emb := rag.NewEmbedder(&mockEmbeddingClient{dimension: 1536}, 20)
 	proc := rag.NewProcessor(p, chunker, emb, store, nil, 2)
 
 	baseID := int64(99960)
@@ -195,31 +130,153 @@ func TestProcessor_MultipleDocuments(t *testing.T) {
 	}
 }
 
-// TestProcessor_StopGraceful 验证优雅关闭不丢失已提交任务。
-func TestProcessor_StopGraceful(t *testing.T) {
+type pausedEmbedding struct{ started chan struct{} }
+
+type recordingEmbedding struct{ models chan string }
+
+func (recordingEmbedding) DefaultModel() string { return "model-a" }
+
+func (e recordingEmbedding) Embed(_ context.Context, texts []string, model string) ([][]float32, int, error) {
+	e.models <- model
+	vectors := make([][]float32, len(texts))
+	for i := range vectors {
+		vectors[i] = make([]float32, 1536)
+		vectors[i][0] = 1
+	}
+	return vectors, 1536, nil
+}
+
+type fixedProcessorChunks []string
+
+func (c fixedProcessorChunks) Split(string) []string { return c }
+
+type batchRecordingEmbeddingClient struct{ inputs chan []string }
+
+func (e batchRecordingEmbeddingClient) CreateEmbeddings(_ context.Context, req adapter.EmbeddingRequest) (*adapter.EmbeddingResponse, error) {
+	e.inputs <- req.Input
+	vectors := make([][]float32, len(req.Input))
+	for i := range vectors {
+		vectors[i] = make([]float32, 1536)
+		vectors[i][0] = float32(i + 1)
+	}
+	return &adapter.EmbeddingResponse{Embeddings: vectors, Dimension: 1536}, nil
+}
+
+// 相同正文只提交一次向量化请求输入，原有分块位置和内容都写入数据库。
+func TestProcessorDeduplicatesNewChunkEmbeddings(t *testing.T) {
 	store := ragMustVectorStore(t)
-	ctx := context.Background()
+	const articleID int64 = 99984
+	require.NoError(t, store.DeleteByArticle(t.Context(), articleID))
+	t.Cleanup(func() { require.NoError(t, store.DeleteByArticle(context.Background(), articleID)) })
+	inputs := make(chan []string, 2)
+	chunks := fixedProcessorChunks{"重复正文", "独立正文", "重复正文"}
+	embedder := rag.NewEmbedder(batchRecordingEmbeddingClient{inputs}, 2)
+	proc := rag.NewProcessor(parser.NewParser(), chunks, embedder, store, nil, 1)
+	t.Cleanup(proc.Stop)
+	for range 2 {
+		terminal := make(chan string, 1)
+		require.NoError(t, proc.Submit(rag.ProcessTask{
+			ArticleID: articleID, KBID: 1, Content: "用于分块的正文", EmbeddingModel: "fixture",
+			OnStatusChange: func(_ int64, status, _ string) {
+				if status == "completed" || status == "failed" {
+					terminal <- status
+				}
+			},
+		}))
+		select {
+		case status := <-terminal:
+			require.Equal(t, "completed", status)
+		case <-time.After(3 * time.Second):
+			t.Fatal("索引未完成")
+		}
+	}
+	require.Len(t, inputs, 1)
+	require.Equal(t, []string{"重复正文", "独立正文"}, <-inputs)
+	stored, err := store.GetChunksByArticle(t.Context(), articleID)
+	require.NoError(t, err)
+	require.Len(t, stored, len(chunks))
+	for i, chunk := range stored {
+		require.Equal(t, i, chunk.ChunkIndex)
+		require.Equal(t, chunks[i], chunk.Content)
+	}
+	snapshots, err := store.GetChunkSnapshots(t.Context(), articleID)
+	require.NoError(t, err)
+	require.Len(t, snapshots, len(chunks))
+	require.Equal(t, snapshots[0].EmbeddingText, snapshots[2].EmbeddingText)
+	require.NotEqual(t, snapshots[0].EmbeddingText, snapshots[1].EmbeddingText)
+}
 
-	p := parser.NewParser()
-	chunker := rag.NewChunker(1000, 200)
-	emb := rag.NewEmbedder(&mockEmbeddingClient{dimension: 1024}, 20)
-	proc := rag.NewProcessor(p, chunker, emb, store, nil, 1) // 单 worker
+// 相同正文只复用同一模型的向量，换模型时必须重新计算。
+func TestProcessorReusesOnlySameModelEmbeddings(t *testing.T) {
+	store := ragMustVectorStore(t)
+	const articleID = int64(99983)
+	require.NoError(t, store.DeleteByArticle(t.Context(), articleID))
+	t.Cleanup(func() { require.NoError(t, store.DeleteByArticle(context.Background(), articleID)) })
+	embedder := recordingEmbedding{models: make(chan string, 3)}
+	proc := rag.NewProcessor(parser.NewParser(), rag.NewChunker(1000, 200), embedder, store, nil, 1)
+	t.Cleanup(proc.Stop)
+	for _, model := range []string{"", "model-a", "model-b"} {
+		terminal := make(chan string, 1)
+		require.NoError(t, proc.Submit(rag.ProcessTask{
+			ArticleID: articleID, KBID: 1, Content: "相同正文", EmbeddingModel: model,
+			OnStatusChange: func(_ int64, status, _ string) {
+				if status == "completed" || status == "failed" {
+					terminal <- status
+				}
+			},
+		}))
+		select {
+		case status := <-terminal:
+			require.Equal(t, "completed", status)
+		case <-time.After(3 * time.Second):
+			t.Fatal("索引未完成")
+		}
+	}
+	require.Len(t, embedder.models, 2)
+	require.Equal(t, "model-a", <-embedder.models)
+	require.Equal(t, "model-b", <-embedder.models)
+	chunks, err := store.GetChunkSnapshots(t.Context(), articleID)
+	require.NoError(t, err)
+	require.Len(t, chunks, 1)
+	require.Equal(t, "model-b", chunks[0].EmbeddingModel)
+}
 
-	articleID := int64(99980)
-	_ = store.DeleteByArticle(ctx, articleID)
+func (e pausedEmbedding) Embed(ctx context.Context, _ []string, _ string) ([][]float32, int, error) {
+	close(e.started)
+	<-ctx.Done()
+	return nil, 0, ctx.Err()
+}
 
-	proc.Submit(rag.ProcessTask{
-		ArticleID: articleID,
-		KBID:      1,
-		Content:   "测试文本内容。",
-	})
-
-	// 立即停止（worker 应完成当前任务后再退出）
-	time.Sleep(100 * time.Millisecond)
-	proc.Stop()
-
-	// 验证任务完成
-	chunks, _ := store.GetChunksByArticle(ctx, articleID)
-	t.Logf("Stop 后 article %d 有 %d 个分块", articleID, len(chunks))
-	_ = store.DeleteByArticle(ctx, articleID)
+// 处理中的任务和排队任务都提交恢复状态，排队任务无需读取正文。
+func TestProcessor_StopPersistsInterruptedQueue(t *testing.T) {
+	emb := pausedEmbedding{started: make(chan struct{})}
+	proc := rag.NewProcessor(parser.NewParser(), rag.NewChunker(1000, 200), emb, ragMustVectorStore(t), nil, 1)
+	t.Cleanup(proc.Stop)
+	const firstID, queuedID = int64(99980), int64(99981)
+	interrupted := make(chan int64, 2)
+	task := func(id int64) rag.ProcessTask {
+		return rag.ProcessTask{
+			ArticleID: id, KBID: 1, Content: "本地索引任务。",
+			OnInterrupted: func(id int64) { interrupted <- id },
+			OnStatusChange: func(articleID int64, status, _ string) {
+				if articleID == queuedID || status == "failed" || status == "completed" {
+					t.Errorf("关闭期间出现意外状态: %d %s", articleID, status)
+				}
+			},
+		}
+	}
+	require.NoError(t, proc.Submit(task(firstID)))
+	select {
+	case <-emb.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("首任务没有进入向量化")
+	}
+	require.NoError(t, proc.Submit(task(queuedID)))
+	var stops sync.WaitGroup
+	stops.Go(proc.Stop)
+	stops.Go(proc.Stop)
+	stops.Wait()
+	require.Len(t, interrupted, 2)
+	require.ElementsMatch(t, []int64{firstID, queuedID}, []int64{<-interrupted, <-interrupted})
+	require.ErrorContains(t, proc.Submit(rag.ProcessTask{ArticleID: 99982}), "已关闭")
 }

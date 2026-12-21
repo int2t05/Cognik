@@ -7,6 +7,7 @@ import { useTranslations, useLocale } from 'next-intl';
 import {
   createKnowledgeCandidate,
   getAdminTicketDetail,
+  TICKET_SOURCE_TURBO,
   updateTicketStatus,
   type TicketDetail,
 } from '@/lib/api/ticket';
@@ -37,6 +38,13 @@ const ACTION_KEYS: Record<string, string> = {
   resolve: 'ticket.action.resolve',
   close: 'ticket.action.close',
   withdraw: 'ticket.action.withdraw',
+  turbo_claim: 'ticket.action.turbo_claim',
+  turbo_draft: 'ticket.action.turbo_draft',
+  turbo_retry: 'ticket.action.turbo_retry',
+  turbo_research_attention: 'ticket.action.turbo_research_attention',
+  turbo_approved: 'ticket.action.turbo_approved',
+  turbo_needs_attention: 'ticket.action.turbo_needs_attention',
+  turbo_indexed: 'ticket.action.turbo_indexed',
 };
 
 export default function AdminTicketDetailPage() {
@@ -98,7 +106,7 @@ export default function AdminTicketDetailPage() {
       <div className="mb-5 flex items-center gap-3">
         <StatusBadge type="ticket" status={ticket.status} />
         <span className="text-caption text-[var(--color-text-muted-48)]">
-          {ticket.ticket_no} · {t('ticket.submitter', { name: ticket.submitter_name || '-' })} · {formatDate(ticket.created_at, locale)}
+          {ticket.ticket_no} · {t('ticket.submitter', { name: ticket.source === TICKET_SOURCE_TURBO ? 'Turbo Agent' : ticket.submitter_name || '-' })} · {formatDate(ticket.created_at, locale)}
         </span>
         {ticket.tags && ticket.tags.length > 0 && (
           <span className="flex flex-wrap gap-1">
@@ -150,7 +158,7 @@ export default function AdminTicketDetailPage() {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="0">{t('ticket.selectKb')}</SelectItem>
-              {(kbs || []).map((kb) => (
+              {(kbs || []).filter(kb => kb.scope === 'shared').map((kb) => (
                 <SelectItem key={kb.id} value={String(kb.id)}>
                   {kb.name}
                 </SelectItem>

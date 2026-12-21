@@ -3,7 +3,7 @@
  *
  * 覆盖：登录/刷新/登出/改密 — 正常流程与错误场景。
  */
-import { test, expect, type APIRequestContext } from '@playwright/test';
+import { test, expect } from '@playwright/test';
 import {
   API_URL,
   loginAsAdmin,

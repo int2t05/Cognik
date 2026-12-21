@@ -11,11 +11,7 @@ export const EXPIRE_MS = 7 * 24 * 3600 * 1000; // 7 天
 export interface SavedAccount {
   username: string;
   realName: string;
-  token: string;
   refreshToken: string;
-  roles: string[];
-  permissions: string[];
-  menus: unknown[];
   savedAt: number;
 }
 

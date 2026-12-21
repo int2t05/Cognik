@@ -54,7 +54,6 @@ type Message struct {
 	Content          string     `json:"content"`
 	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       string     `json:"tool_call_id,omitempty"` // 仅 Tool 角色
-	ToolName         string     `json:"tool_name,omitempty"`    // 仅 Tool 角色
 	ReasoningContent string     `json:"reasoning_content,omitempty"`
 }
 
@@ -80,12 +79,12 @@ func ToolMessage(content, toolCallID string) *Message {
 
 // ParameterInfo 工具参数描述。
 type ParameterInfo struct {
-	Type      DataType                 // 参数类型
-	ElemInfo  *ParameterInfo           // 数组元素类型（Type=Array 时）
+	Type      DataType                  // 参数类型
+	ElemInfo  *ParameterInfo            // 数组元素类型（Type=Array 时）
 	SubParams map[string]*ParameterInfo // 对象子参数（Type=Object 时）
-	Desc      string                   // 描述
-	Enum      []string                 // 枚举值（Type=String 时）
-	Required  bool                     // 是否必填
+	Desc      string                    // 描述
+	Enum      []string                  // 枚举值（Type=String 时）
+	Required  bool                      // 是否必填
 }
 
 // ParamsOneOf 工具参数 schema——params 表示法（map[string]*ParameterInfo）。
@@ -167,8 +166,8 @@ type ToolInfo struct {
 
 // OpenAITool OpenAI function-calling tool 定义（序列化用）。
 type OpenAITool struct {
-	Type     string             `json:"type"` // "function"
-	Function OpenAIFunctionDef  `json:"function"`
+	Type     string            `json:"type"` // "function"
+	Function OpenAIFunctionDef `json:"function"`
 }
 
 // OpenAIFunctionDef OpenAI function 定义。
@@ -205,8 +204,8 @@ func ToOpenAITools(toolInfos []*ToolInfo) ([]OpenAITool, error) {
 // MarshalJSON ToolInfo 序列化（兼容 JSON 持久化，如 session 存储）。
 func (t *ToolInfo) MarshalJSON() ([]byte, error) {
 	type alias struct {
-		Name   string                   `json:"name"`
-		Desc   string                   `json:"desc"`
+		Name   string                    `json:"name"`
+		Desc   string                    `json:"desc"`
 		Params map[string]*ParameterInfo `json:"params,omitempty"`
 	}
 	a := alias{Name: t.Name, Desc: t.Desc}

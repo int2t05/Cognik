@@ -11,6 +11,23 @@ test.describe('系统配置', () => {
     await loginAsAdmin(page, '/admin/config/system');
   });
 
+  test('Turbo 模式切换后刷新仍保留设置', async ({ page }) => {
+    const mode = page.getByRole('combobox', { name: 'Turbo 模式' });
+    await expect(mode).toBeEnabled();
+    const original = (await mode.innerText()).trim();
+    const changed = original === '开启' ? '关闭' : '开启';
+
+    await mode.click();
+    await page.getByRole('option', { name: changed, exact: true }).click();
+    await expect(mode).toHaveText(changed);
+    await page.reload();
+    await expect(mode).toHaveText(changed);
+
+    await mode.click();
+    await page.getByRole('option', { name: original, exact: true }).click();
+    await expect(mode).toHaveText(original);
+  });
+
   test('系统配置页面渲染配置项', async ({ page }) => {
     await expect(page.getByRole('heading', { name: /系统配置/i })).toBeVisible();
     // 至少有一个配置项行

@@ -16,7 +16,7 @@ interface UseBatchSelectionOptions<T extends { id: Id }> {
   onError?: (message: string) => void;
 }
 
-interface UseBatchSelectionReturn<T extends { id: Id }> {
+interface UseBatchSelectionReturn {
   selectedIds: Set<Id>;
   confirmDelete: boolean;
   deleting: boolean;
@@ -32,7 +32,7 @@ export function useBatchSelection<T extends { id: Id }>({
   batchDeleteFn,
   onMutate,
   onError,
-}: UseBatchSelectionOptions<T>): UseBatchSelectionReturn<T> {
+}: UseBatchSelectionOptions<T>): UseBatchSelectionReturn {
   const t = useTranslations();
   const [selectedIds, setSelectedIds] = useState<Set<Id>>(new Set());
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -69,7 +69,7 @@ export function useBatchSelection<T extends { id: Id }>({
       setDeleting(false);
       setConfirmDelete(false);
     }
-  }, [selectedIds, batchDeleteFn, onMutate, onError]);
+  }, [selectedIds, batchDeleteFn, onMutate, onError, t]);
 
   return {
     selectedIds,

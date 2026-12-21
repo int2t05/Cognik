@@ -6,7 +6,7 @@ import { useMemo } from 'react';
 import { useTranslations } from 'next-intl';
 import { useAuth, type Menu } from '@/hooks/useAuth';
 import { useUnreadCount } from '@/hooks/useUnreadCount';
-import { hasAdminAccess } from '@/lib/roles';
+import { canAccessAdminRoute } from '@/lib/roles';
 import { AppShell, type NavSection, type NavItem } from '@/components/layout/AppShell';
 import { Bot, TicketPlus, ListTodo, MessageSquare, Shield } from 'lucide-react';
 
@@ -39,17 +39,16 @@ export function PortalLayout({ children }: { children: React.ReactNode }) {
   const t = useTranslations();
   const { permissions, menus } = useAuth();
   const { unreadCount } = useUnreadCount();
-  const isAdmin = hasAdminAccess(permissions);
 
-  // 后端菜单 → 管理分区 NavItem。菜单 path 映射到 i18n key，DB 的中文 name 不用。
-  const menuLabel = (path: string): string => {
-    const r = FRONTEND_ROUTES[path] || path;
-    return t.has(`nav.menu.${r}`) ? t(`nav.menu.${r}`) : path;
-  };
+  // 后端菜单路径映射到管理分区的本地化标签。
   const adminItems: NavItem[] = useMemo(() => {
-    if (!isAdmin || !menus.length) return [];
-    const top = menus.filter((m: Menu) => !m.parent_id);
-    const childMenus = menus.filter((m: Menu) => m.parent_id);
+    const menuLabel = (path: string) => {
+      const route = FRONTEND_ROUTES[path] || path;
+      return t.has(`nav.menu.${route}`) ? t(`nav.menu.${route}`) : path;
+    };
+    const visible = menus.filter(m => canAccessAdminRoute(FRONTEND_ROUTES[m.path] || m.path, permissions));
+    const top = visible.filter((m: Menu) => !m.parent_id);
+    const childMenus = visible.filter((m: Menu) => m.parent_id);
     const seen = new Set<string>();
     return top.filter((m: Menu) => {
       const r = FRONTEND_ROUTES[m.path] || m.path;
@@ -66,7 +65,7 @@ export function PortalLayout({ children }: { children: React.ReactNode }) {
         icon: ICON_MAP[c.icon] || <Settings size={18} />,
       })),
     }));
-  }, [isAdmin, menus, t]);
+  }, [menus, permissions, t]);
 
   const nav: NavSection[] = [
     {
@@ -77,7 +76,7 @@ export function PortalLayout({ children }: { children: React.ReactNode }) {
         { path: '/portal/messages', label: t('nav.messages'), icon: <MessageSquare size={18} />, badge: unreadBadge(unreadCount) },
       ],
     },
-    ...(isAdmin && adminItems.length > 0 ? [{ heading: t('nav.admin'), items: adminItems }] : []),
+    ...(adminItems.length > 0 ? [{ heading: t('nav.admin'), items: adminItems }] : []),
   ];
 
   return (

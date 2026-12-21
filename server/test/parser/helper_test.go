@@ -143,36 +143,43 @@ func createMinimalPDF(t *testing.T) []byte {
 
 	var b bytes.Buffer
 
-	// Header
+	// 文件头。
 	b.WriteString("%PDF-1.4\n")
 
-	// Object 1 (Catalog)
+	// 文档目录。
 	obj1Offset := b.Len()
 	b.WriteString("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
 
-	// Object 2 (Pages)
+	// 页面树。
 	obj2Offset := b.Len()
 	b.WriteString("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
 
-	// Object 3 (Page)
+	// 页面引用正文和字体资源。
 	obj3Offset := b.Len()
-	b.WriteString("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]\n/Contents 4 0 R /Resources << >> >>\nendobj\n")
+	b.WriteString("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]\n/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n")
 
-	// Object 4 (Content stream)
+	// 正文流按实际字节数声明长度。
 	obj4Offset := b.Len()
-	b.WriteString("4 0 obj\n<< /Length 44 >>\nstream\nBT\n/F1 12 Tf\n100 700 Td\n(Hello Cognik) Tj\nET\nendstream\nendobj\n")
+	content := "BT\n/F1 24 Tf\n72 700 Td\n(Cognik Document Parser) Tj\n" +
+		"/F1 14 Tf\n22 TL\nT*\n(This document contains a synthetic example for testing.) Tj\n" +
+		"T*\n(The parser extracts the title and preserves readable text.) Tj\nET\n"
+	fmt.Fprintf(&b, "4 0 obj\n<< /Length %d >>\nstream\n%sendstream\nendobj\n", len(content), content)
 
-	// Cross-reference table
+	obj5Offset := b.Len()
+	b.WriteString("5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+
+	// 交叉引用表。
 	xrefOffset := b.Len()
-	b.WriteString("xref\n0 5\n")
+	b.WriteString("xref\n0 6\n")
 	b.WriteString("0000000000 65535 f \n")
 	fmt.Fprintf(&b, "%010d 00000 n \n", obj1Offset)
 	fmt.Fprintf(&b, "%010d 00000 n \n", obj2Offset)
 	fmt.Fprintf(&b, "%010d 00000 n \n", obj3Offset)
 	fmt.Fprintf(&b, "%010d 00000 n \n", obj4Offset)
+	fmt.Fprintf(&b, "%010d 00000 n \n", obj5Offset)
 
-	// Trailer
-	b.WriteString("trailer\n<< /Size 5 /Root 1 0 R >>\n")
+	// 文件尾指向交叉引用表。
+	b.WriteString("trailer\n<< /Size 6 /Root 1 0 R >>\n")
 	fmt.Fprintf(&b, "startxref\n%d\n%%%%EOF", xrefOffset)
 
 	return b.Bytes()

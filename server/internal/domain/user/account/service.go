@@ -5,10 +5,10 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 
 	"cognik/internal/domain/system/audit"
-	"cognik/internal/infra/cache"
 	"cognik/internal/shared/dto/request"
 	respDto "cognik/internal/shared/dto/response"
 	"cognik/internal/shared/model"
@@ -16,6 +16,7 @@ import (
 	"cognik/internal/shared/pkg/hash"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // AppError 是 errcode.AppError 的类型别名。
@@ -26,12 +27,11 @@ type UserService struct {
 	repo        *UserRepo
 	auditWriter audit.AuditWriter
 	db          *gorm.DB
-	userCache   *cache.UserStatusCache
 }
 
 // NewUserService 创建 UserService 实例。
-func NewUserService(repo *UserRepo, auditWriter audit.AuditWriter, db *gorm.DB, userCache *cache.UserStatusCache) *UserService {
-	return &UserService{repo: repo, auditWriter: auditWriter, db: db, userCache: userCache}
+func NewUserService(repo *UserRepo, auditWriter audit.AuditWriter, db *gorm.DB) *UserService {
+	return &UserService{repo: repo, auditWriter: auditWriter, db: db}
 }
 
 // GetByID 根据 ID 获取用户详情（含角色列表）。
@@ -142,16 +142,15 @@ func (s *UserService) Create(ctx context.Context, req request.CreateUserRequest)
 }
 
 // Update 更新用户基本信息。
-func (s *UserService) Update(ctx context.Context, id int64, req request.UpdateUserRequest) error {
-	user, err := s.repo.GetByID(ctx, id)
-	if err != nil {
+func (s *UserService) Update(ctx context.Context, id, operatorID int64, req request.UpdateUserRequest) error {
+	return s.withAdminProtection(ctx, func(tx *gorm.DB, txRepo *UserRepo) error {
+		user, err := txRepo.GetByID(ctx, id)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return AppError{Code: errcode.ErrNotFound, Message: "用户不存在"}
 		}
-		return err
-	}
-
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err != nil {
+			return err
+		}
 		if err := tx.Model(user).UpdateColumns(map[string]interface{}{
 			"real_name": strings.TrimSpace(req.RealName),
 			"phone":     strings.TrimSpace(req.Phone),
@@ -160,15 +159,11 @@ func (s *UserService) Update(ctx context.Context, id int64, req request.UpdateUs
 			return err
 		}
 
-		txRepo := NewUserRepo(tx)
 		if err := txRepo.AssignRoles(ctx, id, req.RoleIDs); err != nil {
 			return err
 		}
 
-		if err := s.auditWriter.WriteWithTx(ctx, tx, 0, "user.update", "user", id, ""); err != nil {
-			return err
-		}
-		return nil
+		return s.auditWriter.WriteWithTx(ctx, tx, operatorID, "user.update", "user", id, "")
 	})
 }
 
@@ -178,32 +173,26 @@ func (s *UserService) Freeze(ctx context.Context, id int64, operatorID int64) er
 		return AppError{Code: errcode.ErrParam, Message: "不能冻结自己的账号"}
 	}
 
-	target, err := s.repo.GetByID(ctx, id)
-	if err != nil {
+	return s.withAdminProtection(ctx, func(tx *gorm.DB, repo *UserRepo) error {
+		target, err := repo.GetByID(ctx, id)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return AppError{Code: errcode.ErrNotFound, Message: "用户不存在"}
 		}
-		return err
-	}
-
-	if target.Status == model.StatusInactive {
-		return AppError{Code: errcode.ErrAlreadyFrozen, Message: "用户已被冻结"}
-	}
-
-	if err := s.assertNotLastAdmin(ctx, id); err != nil {
-		return err
-	}
-
-	if err := s.repo.UpdateStatus(ctx, id, int(model.StatusInactive)); err != nil {
-		return err
-	}
-	s.invalidateCache(id)
-	s.auditWriter.Write(ctx, operatorID, "user.freeze", "user", id, "")
-	return nil
+		if err != nil {
+			return err
+		}
+		if target.Status == model.StatusInactive {
+			return AppError{Code: errcode.ErrAlreadyFrozen, Message: "用户已被冻结"}
+		}
+		if err := repo.UpdateStatus(ctx, id, int(model.StatusInactive)); err != nil {
+			return err
+		}
+		return s.auditWriter.WriteWithTx(ctx, tx, operatorID, "user.freeze", "user", id, "")
+	})
 }
 
 // Restore 恢复已冻结用户。
-func (s *UserService) Restore(ctx context.Context, id int64) error {
+func (s *UserService) Restore(ctx context.Context, id, operatorID int64) error {
 	user, err := s.repo.GetByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -219,43 +208,42 @@ func (s *UserService) Restore(ctx context.Context, id int64) error {
 	if err := s.repo.UpdateStatus(ctx, id, int(model.StatusActive)); err != nil {
 		return err
 	}
-	s.invalidateCache(id)
-	s.auditWriter.Write(ctx, 0, "user.restore", "user", id, "")
+	s.auditWriter.Write(ctx, operatorID, "user.restore", "user", id, "")
 	return nil
 }
 
-// invalidateCache 清除用户缓存（状态变更后调用）。
-func (s *UserService) invalidateCache(userID int64) {
-	if s.userCache != nil {
-		s.userCache.Invalidate(userID)
-	}
-}
-
-// assertNotLastAdmin 检查目标用户是否为最后一个管理员。
-func (s *UserService) assertNotLastAdmin(ctx context.Context, targetUserID int64) error {
-	roles, err := s.repo.GetUserRoles(ctx, targetUserID)
-	if err != nil {
-		return err
-	}
-	isAdmin := false
-	for _, r := range roles {
-		if r.Name == model.RoleNameAdmin {
-			isAdmin = true
-			break
+// withAdminProtection 串行化可能减少管理员数量的操作，状态、授权和审计一同提交或回滚。
+func (s *UserService) withAdminProtection(ctx context.Context, change func(*gorm.DB, *UserRepo) error) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		repo := NewUserRepo(tx)
+		var role model.Role
+		lock := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("name = ?", model.RoleNameAdmin).Take(&role)
+		if errors.Is(lock.Error, gorm.ErrRecordNotFound) {
+			return change(tx, repo)
 		}
-	}
-	if !isAdmin {
+		if lock.Error != nil {
+			return lock.Error
+		}
+		before, err := repo.CountActiveAdmins(ctx)
+		if err != nil {
+			return err
+		}
+		if err := change(tx, repo); err != nil {
+			return err
+		}
+		if before == 0 {
+			return nil
+		}
+		remaining, err := repo.CountActiveAdmins(ctx)
+		if err != nil {
+			return err
+		}
+		if remaining == 0 {
+			return AppError{Code: errcode.ErrParam, Message: "不能冻结或移除最后一个系统管理员"}
+		}
 		return nil
-	}
-
-	adminCount, err := s.repo.CountActiveAdmins(ctx, targetUserID)
-	if err != nil {
-		return err
-	}
-	if adminCount == 0 {
-		return AppError{Code: errcode.ErrParam, Message: "不能冻结/移除最后一个系统管理员"}
-	}
-	return nil
+	})
 }
 
 // validateUserInput 校验用户输入字段格式。
@@ -290,8 +278,10 @@ func (s *UserService) toDetailResponse(ctx context.Context, user *model.User) (*
 	}
 
 	roleNames := make([]string, len(roles))
+	roleIDs := make([]int64, len(roles))
 	for i, role := range roles {
 		roleNames[i] = role.Name
+		roleIDs[i] = role.ID
 	}
 
 	return &respDto.UserDetailResponse{
@@ -303,12 +293,33 @@ func (s *UserService) toDetailResponse(ctx context.Context, user *model.User) (*
 		Status:     user.Status,
 		FirstLogin: user.FirstLogin,
 		Roles:      roleNames,
+		RoleIDs:    &roleIDs,
 		CreatedAt:  user.CreatedAt.Format("2006-01-02 15:04:05"),
 		UpdatedAt:  user.UpdatedAt.Format("2006-01-02 15:04:05"),
 	}, nil
 }
 
 // BatchDelete 批量删除用户。
-func (s *UserService) BatchDelete(ctx context.Context, ids []int64) (int64, error) {
-	return s.repo.BatchDelete(ctx, ids)
+func (s *UserService) BatchDelete(ctx context.Context, operatorID int64, ids []int64) (int64, error) {
+	if slices.Contains(ids, operatorID) {
+		return 0, AppError{Code: errcode.ErrParam, Message: "不能删除自己的账号"}
+	}
+	var deleted int64
+	err := s.withAdminProtection(ctx, func(tx *gorm.DB, repo *UserRepo) error {
+		users, err := repo.BatchDelete(ctx, ids)
+		if err != nil {
+			return err
+		}
+		for _, user := range users {
+			if err := s.auditWriter.WriteWithTx(ctx, tx, operatorID, "user.delete", "user", user.ID, ""); err != nil {
+				return err
+			}
+		}
+		deleted = int64(len(users))
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return deleted, nil
 }

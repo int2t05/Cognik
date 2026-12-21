@@ -103,7 +103,12 @@ export function AppShell({ nav, crossLink, hideSidebar = false, subbar, padded =
   }, [setCollapsed]);
 
   const toggleSubmenu = (id: string) =>
-    setExpandedMenus((prev) => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; });
+    setExpandedMenus((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
 
   const renderItem = (item: NavItem, depth = 0, siblings: NavItem[]): ReactNode => {
     const hasChildren = !!item.children?.length;

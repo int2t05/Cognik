@@ -3,13 +3,24 @@ package dashboard
 
 import (
 	"context"
+	"sort"
+	"time"
+
+	"cognik/internal/agent/store"
 
 	"gorm.io/gorm"
 )
 
 // DashboardRepo 看板数据访问。
 type DashboardRepo struct {
-	db *gorm.DB
+	db   *gorm.DB
+	chat *store.SQLiteStore
+}
+
+// WithChatStore 注入门户实际使用的对话存储，保留 PostgreSQL 中的历史统计。
+func (r *DashboardRepo) WithChatStore(chat *store.SQLiteStore) *DashboardRepo {
+	r.chat = chat
+	return r
 }
 
 // NewDashboardRepo 创建 DashboardRepo 实例。
@@ -40,31 +51,43 @@ func (r *DashboardRepo) CountByStatus(ctx context.Context, status int16) (int64,
 func (r *DashboardRepo) CountTodayChats(ctx context.Context) (int64, error) {
 	var count int64
 	err := r.db.WithContext(ctx).Raw(
-		"SELECT COUNT(*) FROM chat_sessions WHERE created_at >= CURRENT_DATE AND created_at < CURRENT_DATE + INTERVAL '1 day'",
+		"SELECT COUNT(*) FROM chat_sessions WHERE (created_at AT TIME ZONE 'UTC')::date = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date",
 	).Scan(&count).Error
+	if err != nil || r.chat == nil {
+		return count, err
+	}
+	today := time.Now().UTC().Format(time.DateOnly)
+	points, err := r.chat.CountQuestions(ctx, today, today, false)
+	for _, point := range points {
+		count += point.Count
+	}
 	return count, err
 }
 
-func (r *DashboardRepo) AvgTodayConfidence(ctx context.Context) (float64, error) {
-	var avg float64
-	err := r.db.WithContext(ctx).Raw(
-		"SELECT COALESCE(AVG(confidence), 0) FROM chat_sessions WHERE created_at >= CURRENT_DATE AND created_at < CURRENT_DATE + INTERVAL '1 day'",
-	).Scan(&avg).Error
-	return avg, err
+// AvgTodayConfidence 统计当前对话有检索分数的已完成回复，历史回答置信度口径不同。
+func (r *DashboardRepo) AvgTodayConfidence(ctx context.Context) (*float64, error) {
+	if r.chat == nil {
+		return nil, nil
+	}
+	return r.chat.AvgRetrievalConfidence(ctx, time.Now().UTC().Format(time.DateOnly))
 }
 
-// CountFeedbackByType 按反馈类型统计 chat_messages 表中的反馈数。
-func (r *DashboardRepo) CountFeedbackByType(ctx context.Context, feedbackType int16) (int64, error) {
-	var count int64
-	err := r.db.WithContext(ctx).Raw(
-		"SELECT COUNT(*) FROM chat_messages WHERE feedback = ?", feedbackType,
-	).Scan(&count).Error
-	return count, err
+// CountFeedback 汇总当前回复和历史消息的有帮助与无帮助反馈。
+func (r *DashboardRepo) CountFeedback(ctx context.Context) (helpful, unhelpful int64, err error) {
+	err = r.db.WithContext(ctx).Raw(
+		"SELECT COUNT(*) FILTER (WHERE feedback = ?), COUNT(*) FILTER (WHERE feedback = ?) FROM chat_messages WHERE role = ?",
+		store.FeedbackHelpful, store.FeedbackUnhelpful, "assistant",
+	).Row().Scan(&helpful, &unhelpful)
+	if err != nil || r.chat == nil {
+		return
+	}
+	activeHelpful, activeUnhelpful, err := r.chat.CountFeedback(ctx)
+	return helpful + activeHelpful, unhelpful + activeUnhelpful, err
 }
 
 func (r *DashboardRepo) CountKnowledgeArticles(ctx context.Context) (int64, error) {
 	var count int64
-	err := r.db.WithContext(ctx).Raw("SELECT COUNT(*) FROM knowledge_articles").Scan(&count).Error
+	err := r.db.WithContext(ctx).Raw("SELECT COUNT(*) FROM knowledge_articles a JOIN knowledge_bases b ON b.id=a.kb_id WHERE b.owner_id IS NULL AND b.organization_id IS NULL").Scan(&count).Error
 	return count, err
 }
 
@@ -99,9 +122,9 @@ func (r *DashboardRepo) GetChatTrends(ctx context.Context, startDate, endDate st
 	}
 	err := r.db.WithContext(ctx).Raw(
 		`WITH raw AS (
-  SELECT CASE WHEN ? = 'week' THEN date_trunc('week', created_at) ELSE date_trunc('day', created_at) END AS truncated
+  SELECT date_trunc(?, created_at AT TIME ZONE 'UTC') AS truncated
   FROM chat_sessions
-  WHERE created_at >= ?::date AND created_at < (?::date + INTERVAL '1 day')
+  WHERE (created_at AT TIME ZONE 'UTC')::date BETWEEN ?::date AND ?::date
 )
 SELECT TO_CHAR(truncated, 'YYYY-MM-DD') AS date, COUNT(*) AS count
 FROM raw
@@ -109,5 +132,24 @@ GROUP BY truncated
 ORDER BY truncated`,
 		trunc, startDate, endDate,
 	).Scan(&points).Error
-	return points, err
+	if err != nil || r.chat == nil {
+		return points, err
+	}
+	active, err := r.chat.CountQuestions(ctx, startDate, endDate, granularity == "week")
+	if err != nil {
+		return nil, err
+	}
+	counts := make(map[string]int64, len(points)+len(active))
+	for _, p := range points {
+		counts[p.Date] = p.Count
+	}
+	for _, p := range active {
+		counts[p.Date] += p.Count
+	}
+	points = points[:0]
+	for date, count := range counts {
+		points = append(points, TrendPoint{Date: date, Count: count})
+	}
+	sort.Slice(points, func(i, j int) bool { return points[i].Date < points[j].Date })
+	return points, nil
 }

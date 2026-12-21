@@ -8,10 +8,9 @@ import (
 
 	"cognik/internal/domain/system/audit"
 	"cognik/internal/domain/user/role"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/shared/model"
 	"cognik/internal/shared/pkg/errcode"
+	"cognik/test/shared/dbutil"
 
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
@@ -19,24 +18,9 @@ import (
 
 var roleSvcDB *gorm.DB
 
-func init() {
-	cfg := config.DatabaseConfig{
-		Host:     "localhost",
-		Port:     5432,
-		User:     "cognik",
-		Password: "cognik_dev",
-		DBName:   "cognik_test",
-		SSLMode:  "disable",
-	}
-	db, err := database.Init(cfg)
-	if err != nil {
-		panic(err)
-	}
-	roleSvcDB = db
-}
-
 func setupRoleService(t *testing.T) *role.RoleService {
 	t.Helper()
+	roleSvcDB = dbutil.Open(t)
 	repo := role.NewRoleRepo(roleSvcDB)
 	menuRepo := role.NewMenuRepo(roleSvcDB)
 	auditRepo := audit.NewAuditRepo(roleSvcDB)

@@ -4,13 +4,298 @@ package agent_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"cognik/internal/agent"
+	"cognik/internal/agent/llm"
 	"cognik/internal/agent/tools"
+
+	"github.com/stretchr/testify/require"
 )
+
+// 复盘保留已有摘要、同时间戳的剩余记忆及模型生成期间的新写入。
+func TestAutoDreamPreservesSummaryAndResumesBatches(t *testing.T) {
+	root := t.TempDir()
+	files := tools.NewFileMemoryStore(root, 100)
+	ctx := agent.WithUserID(t.Context(), 7)
+	_, err := files.Remember(ctx, "已有运行经验", "global", agent.AccountReviewKey, 5, "")
+	require.NoError(t, err)
+	oldTime := time.Now().Add(-time.Hour)
+	summaryPath := filepath.Join(agent.AccountMemoryRoot(root, 7), "global", agent.AccountReviewKey+".md")
+	require.NoError(t, os.Chtimes(summaryPath, oldTime, oldTime))
+	for i := 1; i <= 5; i++ {
+		key, err := files.Remember(ctx, fmt.Sprintf("经验-%02d", i), "session", fmt.Sprintf("note-%02d", i), 5, "41")
+		require.NoError(t, err)
+		notePath := filepath.Join(agent.AccountMemoryRoot(root, 7), "sessions", "41", key+".md")
+		require.NoError(t, os.Chtimes(notePath, oldTime, oldTime))
+	}
+	_, err = files.Remember(ctx, "另一会话经验", "session", "note-a", 5, "42")
+	require.NoError(t, err)
+	_, err = files.Remember(agent.WithUserID(t.Context(), 8), "其他账户的经验", "session", "note-a", 5, "43")
+	require.NoError(t, err)
+
+	type requestCapture struct {
+		body string
+		err  error
+	}
+	captures := make(chan requestCapture, 3)
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var input struct{ Messages []*llm.Message }
+		if err := json.NewDecoder(req.Body).Decode(&input); err != nil || len(input.Messages) == 0 {
+			http.Error(w, "无效请求", http.StatusBadRequest)
+			return
+		}
+		call := calls.Add(1)
+		capture := requestCapture{body: input.Messages[len(input.Messages)-1].Content}
+		if call == 1 {
+			_, capture.err = files.Remember(ctx, "复盘期间到达的经验", "session", "note-late", 5, "43")
+			if capture.err == nil {
+				// 还原工具可能保留旧目录时间，新文件仍需按自身时间参加复盘。
+				dir := filepath.Join(agent.AccountMemoryRoot(root, 7), "sessions", "43")
+				capture.err = os.Chtimes(dir, oldTime.Add(-time.Minute), oldTime.Add(-time.Minute))
+			}
+		}
+		captures <- capture
+		if call == 2 {
+			http.Error(w, "临时失败", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"已合并第%d批\"}}]}\n\ndata: [DONE]\n\n", call)
+	}))
+	defer provider.Close()
+	model := llm.NewChatModel(llm.ChatModelConfig{BaseURL: provider.URL, Model: "fixture", Timeout: 3 * time.Second})
+	getModel := func() *llm.ChatModel { return model }
+	review := agent.NewAutoDream(root, files, getModel, time.Minute, 2)
+
+	require.NoError(t, review.MaybeConsolidate(ctx))
+	first := <-captures
+	require.NoError(t, first.err)
+	require.Contains(t, first.body, "已有运行经验")
+	require.Contains(t, first.body, "经验-04")
+	require.NotContains(t, first.body, "经验-05")
+	require.NotContains(t, first.body, "复盘期间到达的经验")
+	initial, err := files.ReadAccountReview(ctx)
+	require.NoError(t, err)
+	require.True(t, initial.HasBacklog)
+	require.Equal(t, "41/note-04", initial.EntryKey)
+
+	// 新实例从已提交的复盘游标继续。失败不修改摘要与游标。
+	review = agent.NewAutoDream(root, tools.NewFileMemoryStore(root, 100), getModel, time.Minute, 4)
+	require.Error(t, review.MaybeConsolidate(ctx))
+	retry := <-captures
+	unchanged, err := files.ReadAccountReview(ctx)
+	require.NoError(t, err)
+	require.Equal(t, initial, unchanged)
+	require.NoError(t, review.MaybeConsolidate(ctx))
+	final := <-captures
+	require.Equal(t, retry.body, final.body)
+	require.Contains(t, final.body, "已合并第1批")
+	require.Contains(t, final.body, "经验-05")
+	require.Contains(t, final.body, "另一会话经验")
+	require.Contains(t, final.body, "复盘期间到达的经验")
+	require.NotContains(t, final.body, "其他账户的经验")
+	require.NotContains(t, final.body, "经验-04")
+	saved, err := files.ReadAccountReview(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "已合并第3批", saved.Summary)
+	require.False(t, saved.HasBacklog)
+	require.NoError(t, review.MaybeConsolidate(ctx))
+	require.EqualValues(t, 3, calls.Load())
+}
+
+// 用户在生成期间编辑摘要时，过期的生成结果不能覆盖新正文。
+func TestAccountReviewRejectsStaleSummary(t *testing.T) {
+	ctx := agent.WithUserID(t.Context(), 7)
+	files := tools.NewFileMemoryStore(t.TempDir(), 20)
+	_, err := files.Remember(ctx, "编辑前", "global", agent.AccountReviewKey, 5, "")
+	require.NoError(t, err)
+	previous, err := files.ReadAccountReview(ctx)
+	require.NoError(t, err)
+	require.NoError(t, files.Update(ctx, "global", agent.AccountReviewKey, "人工编辑", ""))
+	next := agent.ReviewCheckpoint{
+		Summary: "过期复盘", ReviewedAt: time.Now(), EntryUpdatedAt: time.Now(), EntryKey: "41/note",
+	}
+	require.ErrorContains(t, files.SaveAccountReview(ctx, previous, next), "已变更")
+	current, err := files.ReadAccountReview(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "人工编辑", current.Summary)
+	require.Empty(t, current.EntryKey)
+}
+
+// 各存储实例只允许同一旧游标被成功提交一次。
+func TestAccountReviewOnlyOneConcurrentCommit(t *testing.T) {
+	root := t.TempDir()
+	for round := range 4 {
+		ctx := agent.WithUserID(t.Context(), int64(round+1))
+		start := make(chan struct{})
+		results := make(chan error, 8)
+		for worker := range 8 {
+			files := tools.NewFileMemoryStore(root, 20)
+			go func() {
+				<-start
+				now := time.Now()
+				results <- files.SaveAccountReview(ctx, agent.ReviewCheckpoint{}, agent.ReviewCheckpoint{
+					Summary: fmt.Sprintf("候选复盘 %d", worker), ReviewedAt: now, EntryUpdatedAt: now, EntryKey: "1/note",
+				})
+			}()
+		}
+		close(start)
+		var winners int
+		for range 8 {
+			err := <-results
+			if err == nil {
+				winners++
+			} else {
+				require.ErrorContains(t, err, "复盘正文或游标已变更")
+			}
+		}
+		require.Equal(t, 1, winners)
+	}
+}
+
+func TestAutoDreamSkipsConcurrentModelCallAndAllowsManualEdit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(agent.WithUserID(t.Context(), 7), 5*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	firstStore := tools.NewFileMemoryStore(root, 20)
+	secondStore := tools.NewFileMemoryStore(root, 20)
+	_, err := firstStore.Remember(ctx, "已有摘要", "global", agent.AccountReviewKey, 5, "")
+	require.NoError(t, err)
+	_, err = firstStore.Remember(ctx, "新经验", "session", "note", 5, "1")
+	require.NoError(t, err)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"新的归纳\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer provider.Close()
+	defer close(release)
+	model := llm.NewChatModel(llm.ChatModelConfig{BaseURL: provider.URL, Model: "fixture"})
+	getModel := func() *llm.ChatModel { return model }
+	first := agent.NewAutoDream(root, firstStore, getModel, time.Nanosecond, 1)
+	second := agent.NewAutoDream(root, secondStore, getModel, time.Nanosecond, 1)
+	workCtx, stopWork := context.WithCancel(ctx)
+	defer stopWork()
+	finished := make(chan error, 1)
+	go func() { finished <- first.MaybeConsolidate(workCtx) }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("首次复盘未到达模型服务")
+	}
+
+	require.NoError(t, second.MaybeConsolidate(ctx))
+	require.EqualValues(t, 1, calls.Load())
+	require.NoError(t, secondStore.Update(ctx, "global", agent.AccountReviewKey, "人工修改后的摘要", ""))
+	stopWork()
+	select {
+	case err := <-finished:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatal("取消后复盘未退出")
+	}
+	checkpoint, err := secondStore.ReadAccountReview(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "人工修改后的摘要", checkpoint.Summary)
+	require.NoError(t, second.MaybeConsolidate(ctx))
+	require.EqualValues(t, 2, calls.Load())
+}
+
+// TestMemoryReceiptRecovery 验证索引重建失败后的重放以及后续写入保护。
+func TestMemoryReceiptRecovery(t *testing.T) {
+	root := t.TempDir()
+	base := agent.WithTurnID(agent.WithUserID(t.Context(), 7), "memory-fixture-turn")
+	remember := agent.WithToolInvocation(base, 0, 0)
+	update := agent.WithToolInvocation(base, 1, 0)
+	forget := agent.WithToolInvocation(base, 2, 0)
+	s := tools.NewFileMemoryStore(root, 20)
+	dir := filepath.Join(agent.AccountMemoryRoot(root, 7), "global")
+	index := filepath.Join(dir, "MEMORY.md")
+	require.NoError(t, os.MkdirAll(index, 0700))
+
+	_, err := s.Remember(remember, "第一次内容\n第二行", "global", "note", 5, "")
+	require.Error(t, err, "索引不能替换目录")
+	// 正文和凭证已提交。新实例可用同一调用修复索引。
+	require.NoError(t, os.Remove(index))
+	s = tools.NewFileMemoryStore(root, 20)
+	items, err := s.List(base, "global", "")
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	require.Equal(t, "第一次内容 第二行", items[0].Description)
+	_, err = s.Remember(remember, "第一次内容\n第二行", "global", "note", 5, "")
+	require.NoError(t, err)
+	require.FileExists(t, index)
+
+	require.NoError(t, s.Update(update, "global", "note", "保留新内容", ""))
+	_, err = s.Remember(remember, "第一次内容\n第二行", "global", "note", 5, "")
+	require.NoError(t, err)
+	results, err := s.Recall(base, "保留新内容", "global", 5, "")
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.NotContains(t, results[0].Metadata, "operation_receipts")
+
+	require.NoError(t, s.Forget(forget, "global", "note", ""))
+	items, err = s.List(base, "global", "")
+	require.NoError(t, err)
+	require.Empty(t, items)
+	_, err = s.Remember(agent.WithToolInvocation(base, 3, 0), "重新启用", "global", "note", 5, "")
+	require.NoError(t, err)
+	require.NoError(t, s.Forget(forget, "global", "note", ""))
+	items, err = s.List(base, "global", "")
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	require.Equal(t, "重新启用", items[0].Description)
+}
+
+func TestMemoryStore_IsolatesAccountsAndSessions(t *testing.T) {
+	store, _ := newMemoryStore(t)
+	first := agent.WithUserID(t.Context(), 1)
+	second := agent.WithUserID(t.Context(), 2)
+	if _, err := store.Remember(first, "private account memory", "global", "private-note", 5, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Remember(first, "private session memory", "session", "session-note", 5, "42"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, check := range []struct {
+		ctx     context.Context
+		scope   string
+		session string
+		count   int
+	}{
+		{first, "global", "", 1},
+		{second, "global", "", 0},
+		{first, "session", "42", 1},
+		{first, "session", "43", 0},
+		{second, "session", "42", 0},
+	} {
+		entries, err := store.Recall(check.ctx, "private", check.scope, 5, check.session)
+		if err != nil || len(entries) != check.count {
+			t.Fatalf("范围 %s 会话 %s 应返回 %d 条，实际 %d 条，错误 %v", check.scope, check.session, check.count, len(entries), err)
+		}
+	}
+}
 
 // newMemoryStore 创建临时存储目录的 FileMemoryStore。
 // root 含 "memory" 后缀（与生产 cfg.Memory.StorageRoot = {data_root}/memory 一致），
@@ -148,6 +433,174 @@ func TestMemoryStore_RecallDescriptionMatch(t *testing.T) {
 	}
 	if len(results) == 0 {
 		t.Fatal("应通过 description 匹配到记忆")
+	}
+}
+
+func TestMemoryStore_RecallRanksBodyFirstAndHonorsCancellation(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "global")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	for name, content := range map[string]string{
+		"a.md": "---\ndescription: 检索验收\n---\n旧正文",
+		"b.md": "检索验收规则",
+		"c.md": "---\nstatus: disabled\n---\n检索验收旧版本",
+		"d.md": "检索验收例子",
+		"e.md": "检索验收记录",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
+	}
+	files := tools.NewFileMemoryStore(root, 20)
+	results, err := files.Recall(t.Context(), "检索验收", "global", 2, "")
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+	require.Equal(t, "b.md", filepath.Base(results[0].Source))
+	require.Equal(t, "d.md", filepath.Base(results[1].Source))
+
+	results, err = files.Recall(t.Context(), "检索验收", "global", 4, "")
+	require.NoError(t, err)
+	require.Len(t, results, 4)
+	require.Equal(t, 0.5, results[3].Score)
+	require.Equal(t, "a.md", filepath.Base(results[3].Source))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	results, err = files.Recall(ctx, "检索验收", "global", 2, "")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, results)
+}
+
+// 验证跨越读取批次后仍按正文优先排列，并即时读取其他实例的更新。
+func TestMemoryStore_RecallAcrossBatchesAndInstances(t *testing.T) {
+	root := t.TempDir()
+	ctx := agent.WithUserID(t.Context(), 7)
+	dir := filepath.Join(agent.AccountMemoryRoot(root, 7), "global")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	for i := range 64 {
+		body := "常规运行说明"
+		if i == 15 || i == 28 || i == 47 {
+			body = "归档验收记录"
+		}
+		name := fmt.Sprintf("note-%02d.md", i)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "note-00.md"),
+		[]byte("---\ndescription: 归档验收参考\n---\n常规说明"), 0o600))
+	reader := tools.NewFileMemoryStore(root, 20)
+	writer := tools.NewFileMemoryStore(root, 20)
+
+	recall := func(query string) []tools.MemoryEntry {
+		t.Helper()
+		results, err := reader.Recall(ctx, query, "global", 4, "")
+		require.NoError(t, err)
+		return results
+	}
+	results := recall("归档验收")
+	require.Len(t, results, 4)
+	for i, name := range []string{"note-15.md", "note-28.md", "note-47.md", "note-00.md"} {
+		require.Equal(t, name, filepath.Base(results[i].Source))
+	}
+	require.Equal(t, 0.5, results[3].Score)
+
+	require.NoError(t, writer.Update(ctx, "global", "note-28", "新的恢复记录", ""))
+	require.NoError(t, writer.Forget(ctx, "global", "note-47", ""))
+	require.NoError(t, os.Remove(filepath.Join(dir, "note-15.md")))
+	results = recall("归档验收")
+	require.Len(t, results, 1)
+	require.Equal(t, "note-00.md", filepath.Base(results[0].Source))
+	results = recall("新的恢复记录")
+	require.Len(t, results, 1)
+	require.Equal(t, "note-28.md", filepath.Base(results[0].Source))
+
+	other, err := reader.Recall(agent.WithUserID(t.Context(), 8), "新的恢复记录", "global", 4, "")
+	require.NoError(t, err)
+	require.Empty(t, other)
+}
+
+func TestMemoryStore_RecallLiteralPrefilter(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "global")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	data := "---\ndescription: 迁移 0987\noperation_receipts: 内部编号\n---\nPostgreSQL版本 16"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "db.md"), []byte(data), 0o600))
+	files := tools.NewFileMemoryStore(root, 20)
+	for q, want := range map[string]float64{"POSTGRESQL": 1, "postgresql版本 16": 1, "迁移 0987": 0.5, "内部编号": 0, "版本 17": 0} {
+		hits, err := files.Recall(t.Context(), q, "global", 5, "")
+		require.NoError(t, err)
+		if want == 0 {
+			require.Empty(t, hits, q)
+			continue
+		}
+		require.Len(t, hits, 1, q)
+		require.Equal(t, want, hits[0].Score, q)
+	}
+}
+
+func TestMemoryStore_RecallExactBeforeSynonym(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "global")
+	require.NoError(t, os.Mkdir(dir, 0700))
+	for i := range 45 {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("a%02d.md", i)), []byte("例会记录"), 0600))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "z.md"), []byte("周会时间"), 0600))
+	files := tools.NewFileMemoryStore(root, 20)
+	hits, err := files.RecallEither(t.Context(), "周会", "例会", "global", 2, "")
+	require.NoError(t, err)
+	require.Len(t, hits, 2)
+	require.Equal(t, "z.md", filepath.Base(hits[0].Source))
+	require.Equal(t, "a00.md", filepath.Base(hits[1].Source))
+}
+
+func TestMemoryStore_RecallSynonym(t *testing.T) {
+	files := tools.NewFileMemoryStore(t.TempDir(), 20)
+	ctx := t.Context()
+	_, err := files.Remember(ctx, "每周例会安排在星期三", "global", "meeting", 5, "")
+	require.NoError(t, err)
+	tool := tools.NewMemoryTool(files)
+	for _, query := range []string{"周会", "例会"} {
+		result, err := tool.Call(ctx, fmt.Sprintf(`{"action":"recall","scope":"global","query":%q,"synonym":"每周例会时间"}`, query), nil)
+		require.NoError(t, err)
+		require.Equal(t, "[1] score=1.000 meeting.md\n    每周例会安排在星期三", result)
+	}
+}
+
+// BenchmarkMemoryRecall 包含工具参数解析、文件召回和结果格式化。
+func BenchmarkMemoryRecall(b *testing.B) {
+	root := b.TempDir()
+	dir := filepath.Join(root, "global")
+	require.NoError(b, os.Mkdir(dir, 0o700))
+	for i := range 1000 {
+		content := fmt.Sprintf("---\ndescription: 索引条目 %04d\n---\n索引验收 %s", i, strings.Repeat("检查文档召回", 50))
+		if i == 999 {
+			content += " 迁移PostgreSQL记录"
+		}
+		require.NoError(b, os.WriteFile(filepath.Join(dir, fmt.Sprintf("note-%04d.md", i)), []byte(content), 0o600))
+	}
+	files := tools.NewFileMemoryStore(root, 20)
+	tool := tools.NewMemoryTool(files)
+	_, err := files.Recall(b.Context(), "缺失主题", "global", 5, "")
+	require.NoError(b, err)
+	for _, scenario := range []struct {
+		name, query string
+		want        string
+	}{{"前部密集命中", "索引验收", "note-0004.md"}, {"尾部混合命中", "迁移postgresql记录", "note-0999.md"}, {"描述命中", "索引条目 0987", "note-0987.md"}, {"未命中", "缺失主题", "无相关记忆"}} {
+		b.Run(scenario.name, func(b *testing.B) {
+			args := fmt.Sprintf(`{"action":"recall","scope":"global","query":%q,"limit":5}`, scenario.query)
+			times := make([]time.Duration, b.N)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				start := time.Now()
+				result, err := tool.Call(b.Context(), args, nil)
+				times[i] = time.Since(start)
+				if err != nil || !strings.Contains(result, scenario.want) {
+					b.Fatalf("召回不符 %q, %v", result, err)
+				}
+			}
+			b.StopTimer()
+			slices.Sort(times)
+			b.ReportMetric(float64(times[(len(times)*95+99)/100-1].Microseconds()), "p95_us")
+		})
 	}
 }
 

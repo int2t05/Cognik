@@ -5,6 +5,7 @@ package parser
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -59,6 +60,11 @@ func NewParser(opts ...ParserOption) *Parser {
 // reader 在解析完成后不会关闭，由调用方负责关闭。
 // fileType 支持：pdf / docx / xlsx / pptx / md / txt / doc / xls / ppt（大小写不敏感）。
 func (p *Parser) Parse(reader io.Reader, fileType string) (*ParseResult, error) {
+	return p.ParseContext(context.Background(), reader, fileType)
+}
+
+// ParseContext 保留调用方截止时间。
+func (p *Parser) ParseContext(ctx context.Context, reader io.Reader, fileType string) (*ParseResult, error) {
 	// 缓冲全部字节：MinerU 失败后降级到本地需要复用原始数据
 	data, err := io.ReadAll(io.LimitReader(reader, maxDocumentSize))
 	if err != nil {
@@ -67,38 +73,67 @@ func (p *Parser) Parse(reader io.Reader, fileType string) (*ParseResult, error) 
 	if len(data) >= maxDocumentSize {
 		return nil, fmt.Errorf("文档超过大小上限 %dMB", maxDocumentSize/(1024*1024))
 	}
+	return p.ParseSizedContext(ctx, bytes.NewReader(data), int64(len(data)), fileType)
+}
+
+// ParseSized 从可随机访问且大小已知的输入解析，云端失败后可重新读取原文件。
+func (p *Parser) ParseSized(source io.ReaderAt, size int64, fileType string) (*ParseResult, error) {
+	return p.ParseSizedContext(context.Background(), source, size, fileType)
+}
+
+// ParseSizedContext 在云端阶段尊重调用方取消，云端自身超时仍可降级。
+func (p *Parser) ParseSizedContext(ctx context.Context, source io.ReaderAt, size int64, fileType string) (*ParseResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if size < 0 || size >= maxDocumentSize {
+		return nil, fmt.Errorf("文档大小无效或超过 %dMB", maxDocumentSize/(1024*1024))
+	}
+	reader := io.NewSectionReader(source, 0, size)
 
 	// 1. MinerU 云端解析（仅富文档走云端，txt/md 纯文本直接本地解析避免无谓往返）
 	ft := strings.ToLower(fileType)
 	if p.mineru != nil && ft != "txt" && ft != "md" && ft != "markdown" {
 		fileName := "document." + ft
-		result, err := p.mineru.Parse(bytes.NewReader(data), fileName)
+		result, err := p.mineru.ParseContext(ctx, reader, fileName)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err == nil {
 			normalizeImagePaths(result)
 			return result, nil
 		}
 		slog.Warn("MinerU 解析失败，降级到本地解析", "file_type", fileType, "error", err)
+		if _, err := reader.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
 	}
 
 	// 2. 本地降级
-	var result *ParseResult
+	var (
+		result *ParseResult
+		err    error
+	)
 	switch ft {
 	case "txt", "md", "markdown":
-		result, err = local.ParseTxt(bytes.NewReader(data))
+		result, err = local.ParseTxt(reader)
 	case "docx":
-		result, err = local.ParseDocx(bytes.NewReader(data))
+		result, err = local.ParseDocxAt(reader, size)
 	case "pdf":
-		result, err = local.ParsePDF(bytes.NewReader(data))
+		result, err = local.ParsePDFAt(reader, size)
 	case "xlsx":
-		result, err = local.ParseXLSX(bytes.NewReader(data))
+		result, err = local.ParseXLSX(reader)
 	case "pptx":
-		result, err = local.ParsePPTX(bytes.NewReader(data))
+		result, err = local.ParsePPTX(reader)
 	case "doc", "xls", "ppt":
-		result, err = local.ParseLegacy(bytes.NewReader(data), fileType)
+		result, err = local.ParseLegacy(reader, fileType)
 	default:
 		return nil, fmt.Errorf("不支持的文件类型: %s（支持: pdf/docx/xlsx/pptx/md/txt/doc/xls/ppt）", fileType)
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	normalizeImagePaths(result)

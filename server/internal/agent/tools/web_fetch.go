@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"cognik/internal/agent"
 	"cognik/internal/infra/adapter"
@@ -20,11 +21,15 @@ import (
 type WebFetchTool struct {
 	chain    *adapter.FetchChain
 	maxBytes int64
+	timeout  time.Duration
 }
 
 // NewWebFetchTool 创建网页提取工具。
-func NewWebFetchTool(chain *adapter.FetchChain, maxBytes int64) *WebFetchTool {
-	return &WebFetchTool{chain: chain, maxBytes: maxBytes}
+func NewWebFetchTool(chain *adapter.FetchChain, maxBytes int64, timeout time.Duration) *WebFetchTool {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	return &WebFetchTool{chain: chain, maxBytes: maxBytes, timeout: timeout}
 }
 
 // Info 返回工具元信息。
@@ -49,17 +54,26 @@ type webFetchParams struct {
 	URL string `json:"url"`
 }
 
+// CanRetryRead 网页抓取复用现有 URL 校验和读取链路。
+func (t *WebFetchTool) CanRetryRead(string) bool { return true }
+
 // Call 提取网页内容，返回 Markdown。
 func (t *WebFetchTool) Call(ctx context.Context, args string, emit agent.EventSink) (string, error) {
 	var params webFetchParams
 	if err := json.Unmarshal([]byte(args), &params); err != nil {
 		return "", fmt.Errorf("invalid args: %w", err)
 	}
-	if strings.TrimSpace(params.URL) == "" {
+	params.URL = strings.TrimSpace(params.URL)
+	if params.URL == "" {
 		return "", fmt.Errorf("url is required")
 	}
+	if agent.LocalKnowledgeOnly(ctx, params.URL) {
+		return "", fmt.Errorf("本次检索限于可访问的知识库，请勿联网")
+	}
 
-	markdown, meta, err := t.chain.Fetch(ctx, params.URL)
+	fetchCtx, cancel := context.WithTimeout(ctx, t.timeout)
+	defer cancel()
+	markdown, meta, err := t.chain.Fetch(fetchCtx, params.URL)
 	if err != nil {
 		return "", fmt.Errorf("提取失败: %w", err)
 	}

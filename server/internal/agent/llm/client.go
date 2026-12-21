@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -26,10 +28,60 @@ type ChatModelConfig struct {
 
 // ChatModel OpenAI 兼容 LLM 客户端。
 type ChatModel struct {
-	httpClient *http.Client
-	apiKey     string
-	model      string
-	baseURL    string // 不含尾部 /
+	httpClient      *http.Client
+	apiKey          string
+	model           string
+	baseURL         string // 不含尾部 /
+	reasoningEffort string
+	thinking        *thinkingOptions
+}
+
+// WithLowReasoning 为有时限的调用启用 DeepSeek Flash 官方端点支持的低推理档。
+func (m *ChatModel) WithLowReasoning() *ChatModel {
+	endpoint, err := url.Parse(m.baseURL)
+	if err != nil || endpoint.Scheme != "https" || !strings.EqualFold(endpoint.Hostname(), "api.deepseek.com") ||
+		m.model != "deepseek-flash" {
+		return m
+	}
+	profile := *m
+	profile.reasoningEffort = "low"
+	return &profile
+}
+
+// ForSummary 仅为已验证的摘要端点调整推理开销。网关协议不同，不能只按模型名发送扩展字段。
+func (m *ChatModel) ForSummary() *ChatModel {
+	if m.model != "glm-5.2" && m.model != "volcengine/deepseek-v4.1-flash" {
+		return m.WithLowReasoning()
+	}
+	return m.withGatewayThinkingDisabled()
+}
+
+// ForDocumentReview 仅对已验证的网关模型调整逐段复核，起草与问答沿用原配置。
+func (m *ChatModel) ForDocumentReview() *ChatModel {
+	if m.model != "volcengine/deepseek-v4.1-flash" {
+		return m.WithLowReasoning()
+	}
+	return m.withGatewayThinkingDisabled()
+}
+
+func (m *ChatModel) withGatewayThinkingDisabled() *ChatModel {
+	endpoint, err := url.Parse(m.baseURL)
+	if err != nil || endpoint.Scheme != "https" || !strings.HasSuffix(strings.ToLower(endpoint.Hostname()), ".apigateway-cn-beijing.volceapi.com") {
+		return m
+	}
+	profile := *m
+	profile.thinking = &thinkingOptions{Type: "disabled"}
+	return &profile
+}
+
+// CompletionStatusError 保留上游状态码，调用方可据此分类失败。
+type CompletionStatusError struct {
+	StatusCode int
+	detail     string
+}
+
+func (e *CompletionStatusError) Error() string {
+	return fmt.Sprintf("LLM 返回 %d: %s", e.StatusCode, e.detail)
 }
 
 // NewChatModel 构造客户端。BaseURL 去尾部 /，Timeout 默认 5min。
@@ -51,6 +103,9 @@ func NewChatModel(cfg ChatModelConfig) *ChatModel {
 // 返回 response body（stream=true 调用方负责关闭）或非流式完整 JSON。
 func (m *ChatModel) requestChatCompletion(ctx context.Context, messages []*Message, tools []OpenAITool, stream bool) (*http.Response, error) {
 	reqBody := m.buildRequestBody(messages, tools, stream)
+	if stream && ctx.Value(usageRecorderKey{}) != nil {
+		reqBody.StreamOptions = &streamOptions{IncludeUsage: true}
+	}
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("序列化请求失败: %w", err)
@@ -70,32 +125,44 @@ func (m *ChatModel) requestChatCompletion(ctx context.Context, messages []*Messa
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		raw, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("LLM 返回 %d: %s", resp.StatusCode, string(raw))
+		return nil, &CompletionStatusError{StatusCode: resp.StatusCode, detail: string(raw)}
 	}
 	return resp, nil
 }
 
 // requestBody OpenAI Chat Completion 请求体（序列化用）。
 type requestBody struct {
-	Model    string        `json:"model"`
-	Messages []reqMessage  `json:"messages"`
-	Tools    []OpenAITool   `json:"tools,omitempty"`
-	Stream   bool          `json:"stream,omitempty"`
+	Model           string           `json:"model"`
+	Messages        []reqMessage     `json:"messages"`
+	Tools           []OpenAITool     `json:"tools,omitempty"`
+	Stream          bool             `json:"stream,omitempty"`
+	StreamOptions   *streamOptions   `json:"stream_options,omitempty"`
+	ReasoningEffort string           `json:"reasoning_effort,omitempty"`
+	Thinking        *thinkingOptions `json:"thinking,omitempty"`
+}
+
+type thinkingOptions struct {
+	Type string `json:"type"`
+}
+
+type streamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
 }
 
 // reqMessage 请求侧消息（按角色序列化 content/tool_calls/tool_call_id）。
 type reqMessage struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content"`
-	ToolCalls  []reqTool  `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Role             string    `json:"role"`
+	Content          string    `json:"content"`
+	ToolCalls        []reqTool `json:"tool_calls,omitempty"`
+	ToolCallID       string    `json:"tool_call_id,omitempty"`
+	ReasoningContent string    `json:"reasoning_content,omitempty"`
 }
 
 // reqTool 请求侧 tool_call（省略 Index）。
 type reqTool struct {
-	ID       string         `json:"id"`
-	Type     string         `json:"type"`
-	Function FunctionCall   `json:"function"`
+	ID       string       `json:"id"`
+	Type     string       `json:"type"`
+	Function FunctionCall `json:"function"`
 }
 
 // buildRequestBody 组装请求体。
@@ -114,13 +181,22 @@ func (m *ChatModel) buildRequestBody(messages []*Message, tools []OpenAITool, st
 			}
 			rm.ToolCalls = append(rm.ToolCalls, reqTool{ID: tc.ID, Type: typ, Function: tc.Function})
 		}
+		// 推理模型在继续同一轮工具调用时可能需要上游返回的推理上下文。
+		if msg.Role == Assistant && len(rm.ToolCalls) > 0 {
+			rm.ReasoningContent = msg.ReasoningContent
+		}
 		msgs = append(msgs, rm)
 	}
-	return requestBody{Model: m.model, Messages: msgs, Tools: tools, Stream: stream}
+	return requestBody{Model: m.model, Messages: msgs, Tools: tools, Stream: stream, ReasoningEffort: m.reasoningEffort, Thinking: m.thinking}
 }
 
 // Generate 非流式生成。供记忆提取/压缩器/crag 等 forked agent 调用。
 func (m *ChatModel) Generate(ctx context.Context, messages []*Message) (*Message, error) {
+	if err := reserveRequestInput(ctx, messages, nil); err != nil {
+		return nil, err
+	}
+	var usage json.RawMessage
+	defer func() { recordUsage(ctx, usage) }()
 	resp, err := m.requestChatCompletion(ctx, messages, nil, false)
 	if err != nil {
 		return nil, err
@@ -134,10 +210,14 @@ func (m *ChatModel) Generate(ctx context.Context, messages []*Message) (*Message
 	if err := json.Unmarshal(raw, &cr); err != nil {
 		return nil, fmt.Errorf("解析响应失败: %w (body: %s)", err, truncate(raw, 500))
 	}
+	usage = cr.Usage
 	if len(cr.Choices) == 0 {
 		return nil, fmt.Errorf("LLM 返回无 choices (body: %s)", truncate(raw, 500))
 	}
 	ch := cr.Choices[0]
+	if err := checkFinishReason(ch.FinishReason); err != nil {
+		return nil, err
+	}
 	msg := &Message{
 		Role:             Assistant,
 		Content:          ch.Message.Content,
@@ -150,22 +230,43 @@ func (m *ChatModel) Generate(ctx context.Context, messages []*Message) (*Message
 // Stream 流式生成。返回 StreamReader，调用方 Recv 逐 chunk 读取。
 // tools 直接传入请求的 tools 字段，无需单独注册步骤。
 func (m *ChatModel) Stream(ctx context.Context, messages []*Message, tools []OpenAITool) (*StreamReader[*Message], error) {
+	if err := reserveRequestInput(ctx, messages, tools); err != nil {
+		return nil, err
+	}
 	resp, err := m.requestChatCompletion(ctx, messages, tools, true)
 	if err != nil {
+		recordUsage(ctx, nil)
 		return nil, err
 	}
 	return NewSSEStreamReader(ctx, resp.Body), nil
 }
 
+type inputReservationKey struct{}
+
+// WithInputReservation 为当前轮次的流式和非流式调用绑定同一输入预算。
+func WithInputReservation(ctx context.Context, reserve func(context.Context, []*Message, []OpenAITool) error) context.Context {
+	return context.WithValue(ctx, inputReservationKey{}, reserve)
+}
+
+// reserveRequestInput 在发出请求并计入用量之前确认额度。
+func reserveRequestInput(ctx context.Context, messages []*Message, tools []OpenAITool) error {
+	reserve, _ := ctx.Value(inputReservationKey{}).(func(context.Context, []*Message, []OpenAITool) error)
+	if reserve == nil {
+		return nil
+	}
+	return reserve(ctx, messages, tools)
+}
+
 // SSE 流式响应类型（OpenAI Chat Completion stream）。
 type completionResponse struct {
-	Model   string `json:"model"`
+	Usage   json.RawMessage `json:"usage"`
+	Model   string          `json:"model"`
 	Choices []struct {
-		Index        int `json:"index"`
-		Message      struct {
+		Index   int `json:"index"`
+		Message struct {
 			Role             string         `json:"role"`
 			Content          string         `json:"content"`
-			ToolCalls        []respToolCall  `json:"tool_calls"`
+			ToolCalls        []respToolCall `json:"tool_calls"`
 			ReasoningContent string         `json:"reasoning_content"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
@@ -174,23 +275,84 @@ type completionResponse struct {
 
 // streamChunk 流式 delta（单个 SSE data 块）。
 type streamChunk struct {
+	Usage   json.RawMessage `json:"usage"`
+	Error   *struct{}       `json:"error"`
 	Choices []struct {
 		Index int `json:"index"`
 		Delta struct {
 			Role             string         `json:"role"`
 			Content          string         `json:"content"`
-			ToolCalls        []respToolCall  `json:"tool_calls"`
+			ToolCalls        []respToolCall `json:"tool_calls"`
 			ReasoningContent string         `json:"reasoning_content"`
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 }
 
+// TokenUsage 是供应商报告的单次调用用量。
+type TokenUsage struct {
+	InputTokens       int64
+	OutputTokens      int64
+	CachedInputTokens *int64 // nil 表示本次回执没有有效的缓存分项。
+}
+
+type reportedUsage struct {
+	InputTokens  *int64 `json:"prompt_tokens"`
+	OutputTokens *int64 `json:"completion_tokens"`
+}
+
+type usageRecorderKey struct{}
+
+// WithUsageRecorder 给请求绑定用量记录器。用量缺失时回调收到 nil。
+func WithUsageRecorder(ctx context.Context, record func(context.Context, *TokenUsage)) context.Context {
+	return context.WithValue(ctx, usageRecorderKey{}, record)
+}
+
+// recordUsage 汇报一次调用。字段缺失或无效时保留未知状态。
+func recordUsage(ctx context.Context, raw json.RawMessage) {
+	record, _ := ctx.Value(usageRecorderKey{}).(func(context.Context, *TokenUsage))
+	if record == nil {
+		return
+	}
+	var usage reportedUsage
+	if len(raw) == 0 || json.Unmarshal(raw, &usage) != nil || usage.InputTokens == nil || usage.OutputTokens == nil ||
+		*usage.InputTokens < 0 || *usage.OutputTokens < 0 {
+		record(ctx, nil)
+		return
+	}
+	record(ctx, &TokenUsage{
+		InputTokens:       *usage.InputTokens,
+		OutputTokens:      *usage.OutputTokens,
+		CachedInputTokens: reportedCacheHits(raw, *usage.InputTokens),
+	})
+}
+
+// reportedCacheHits 支持两种 Chat Completions 回执格式，缓存字段异常时保留总用量。
+func reportedCacheHits(raw json.RawMessage, inputTokens int64) *int64 {
+	var usage struct {
+		DeepSeekHits *int64 `json:"prompt_cache_hit_tokens"`
+		Details      struct {
+			CachedTokens *int64 `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+	}
+	if json.Unmarshal(raw, &usage) != nil {
+		return nil
+	}
+	hits := usage.Details.CachedTokens
+	if hits == nil {
+		hits = usage.DeepSeekHits
+	}
+	if hits == nil || *hits < 0 || *hits > inputTokens || (usage.DeepSeekHits != nil && *usage.DeepSeekHits != *hits) {
+		return nil
+	}
+	return hits
+}
+
 // respToolCall OpenAI 响应侧 tool_call（Index 用于流式合并）。
 type respToolCall struct {
-	Index    *int        `json:"index,omitempty"`
-	ID       string      `json:"id"`
-	Type     string      `json:"type"`
+	Index    *int         `json:"index,omitempty"`
+	ID       string       `json:"id"`
+	Type     string       `json:"type"`
 	Function FunctionCall `json:"function"`
 }
 
@@ -215,19 +377,38 @@ func truncate(b []byte, n int) string {
 	return string(b[:n]) + "...(truncated)"
 }
 
-// StreamReader 泛型流式读取器——channel 实现，提供 Recv/Close 接口。
-// Cognik loop.go drainStream 用 Recv() (T, error) + Close()，EOF 检测用 io.EOF。
+// checkFinishReason 区分正常结束、工具调用和提供方主动截断。
+func checkFinishReason(reason string) error {
+	switch reason {
+	case "", "stop", "tool_calls":
+		return nil
+	case "length":
+		return errors.New("模型回复达到长度限制，生成未完成")
+	case "content_filter":
+		return errors.New("模型回复被内容过滤中断")
+	case "insufficient_system_resource", "aborted":
+		return errors.New("模型服务中断生成")
+	default:
+		return errors.New("模型返回无法识别的结束原因")
+	}
+}
+
+// StreamReader 从通道读取增量和最终状态。
 type StreamReader[T any] struct {
 	ch     chan T
 	closed chan struct{}
-	once   bool
+	stop   func()
+	err    error // 由读取协程在关闭 ch 前写入。
 }
 
-// Recv 读取下一个元素。无数据时阻塞；流结束返回 io.EOF。
+// Recv 读取下一个元素，正常结束返回 io.EOF，中断时返回实际错误。
 func (sr *StreamReader[T]) Recv() (T, error) {
 	v, ok := <-sr.ch
 	if !ok {
 		var zero T
+		if sr.err != nil {
+			return zero, sr.err
+		}
 		return zero, io.EOF
 	}
 	return v, nil
@@ -235,11 +416,7 @@ func (sr *StreamReader[T]) Recv() (T, error) {
 
 // Close 关闭读取器。幂等。
 func (sr *StreamReader[T]) Close() {
-	if sr.once {
-		return
-	}
-	sr.once = true
-	close(sr.closed)
+	sr.stop()
 }
 
 // NewSSEStreamReader 启动 goroutine 解析 SSE 流，推 Message chunks 到 channel。
@@ -250,17 +427,28 @@ func NewSSEStreamReader(ctx context.Context, body io.ReadCloser) *StreamReader[*
 		ch:     make(chan *Message, 32),
 		closed: make(chan struct{}),
 	}
+	sr.stop = sync.OnceFunc(func() {
+		close(sr.closed)
+		_ = body.Close()
+	})
+	stopOnCancel := context.AfterFunc(ctx, sr.Close)
 	go func() {
-		defer body.Close()
 		defer close(sr.ch)
+		defer sr.Close()
+		defer stopOnCancel()
+		var usage json.RawMessage
+		defer func() { recordUsage(ctx, usage) }()
 		scanner := bufio.NewScanner(body)
 		// 单行可能较长（大 tool_call arguments），放宽缓冲。
 		scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+		finished := false
 		for scanner.Scan() {
 			select {
 			case <-sr.closed:
+				sr.err = streamClosedError(ctx)
 				return
 			case <-ctx.Done():
+				sr.err = ctx.Err()
 				return
 			default:
 			}
@@ -269,17 +457,45 @@ func NewSSEStreamReader(ctx context.Context, body io.ReadCloser) *StreamReader[*
 				continue
 			}
 			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			if data == "" || data == "[DONE]" {
+			if data == "[DONE]" {
+				return
+			}
+			if data == "" {
 				continue
 			}
 			var chunk streamChunk
 			if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-				continue // 跳过无法解析的块（如注释/心跳）
+				sr.err = errors.New("模型返回无效的流式数据")
+				return
+			}
+			if len(chunk.Usage) != 0 && string(chunk.Usage) != "null" {
+				usage = chunk.Usage
+			}
+			if sr.err != nil {
+				if len(usage) != 0 {
+					return
+				}
+				continue
+			}
+			if chunk.Error != nil {
+				sr.err = errors.New("模型服务返回流式生成错误")
+				return
 			}
 			if len(chunk.Choices) == 0 {
 				continue
 			}
 			ch := chunk.Choices[0]
+			if err := checkFinishReason(ch.FinishReason); err != nil {
+				sr.err = err
+				if ctx.Value(usageRecorderKey{}) == nil || len(usage) != 0 {
+					return
+				}
+				// 失败结论已确定，继续读取供应商在结束帧之后发送的用量。
+				continue
+			}
+			if ch.FinishReason != "" {
+				finished = true
+			}
 			msg := &Message{Role: Assistant}
 			if ch.Delta.Role != "" {
 				msg.Role = RoleType(ch.Delta.Role)
@@ -307,14 +523,31 @@ func NewSSEStreamReader(ctx context.Context, body io.ReadCloser) *StreamReader[*
 			select {
 			case sr.ch <- msg:
 			case <-sr.closed:
+				sr.err = streamClosedError(ctx)
 				return
 			case <-ctx.Done():
+				sr.err = ctx.Err()
 				return
 			}
 		}
-		if err := scanner.Err(); err != nil && !errors.Is(err, context.Canceled) {
-			sr.ch <- &Message{} // 错误以空消息标记（调用方可在 Err 后处理）
+		if sr.err != nil {
+			return
+		}
+		if err := ctx.Err(); err != nil {
+			sr.err = err
+		} else if err := scanner.Err(); err != nil {
+			sr.err = fmt.Errorf("读取模型流失败: %w", err)
+		} else if !finished {
+			sr.err = fmt.Errorf("模型流缺少结束标记: %w", io.ErrUnexpectedEOF)
 		}
 	}()
 	return sr
+}
+
+// streamClosedError 区分请求取消和读取方主动关闭。
+func streamClosedError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return io.ErrClosedPipe
 }

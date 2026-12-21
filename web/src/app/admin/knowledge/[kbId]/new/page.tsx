@@ -13,7 +13,7 @@ import { DocumentUploader } from '@/components/knowledge/DocumentUploader';
 import { toast } from 'sonner';
 import { translateError } from '@/lib/api/error';
 import { PageTitle } from '@/components/shared/PageTitle';
-import { FilePlus, X, AlertTriangle, Loader2 } from 'lucide-react';
+import { FilePlus, AlertTriangle, Loader2 } from 'lucide-react';
 
 export default function NewArticlePage() {
   const t = useTranslations();
@@ -32,7 +32,7 @@ export default function NewArticlePage() {
       try {
         const [kbs, info] = await Promise.all([getKBList(), getLLMInfo()]);
         const kb = kbs.find((k: KB) => k.id === Number(kbId));
-        if (!kb) return;
+        if (!kb || kb.text_only || !info.embedding_model) return;
         const issues: string[] = [];
         if (kb.embedding_model && kb.embedding_model !== info.embedding_model) {
           issues.push(t('kb.mismatchModel', { kbModel: kb.embedding_model, defaultModel: info.embedding_model }));

@@ -14,9 +14,8 @@ import (
 	"time"
 
 	"cognik/internal/domain/ticket"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/shared/model"
+	"cognik/test/shared/dbutil"
 
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -24,18 +23,7 @@ import (
 
 func setupTicketTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	dbCfg := config.DatabaseConfig{
-		Host: "localhost", Port: 5432, User: "cognik", Password: "cognik_dev",
-		DBName: "cognik_test", SSLMode: "disable",
-	}
-	db, err := database.Init(dbCfg)
-	if err != nil {
-		t.Fatalf("初始化数据库失败: %v", err)
-	}
-
-	if err := database.AutoMigrate(db, 1536); err != nil {
-		t.Fatalf("AutoMigrate 失败: %v", err)
-	}
+	db := dbutil.Open(t)
 	db.Exec(`CREATE TABLE IF NOT EXISTS users (
 		id BIGSERIAL PRIMARY KEY, username VARCHAR(64) NOT NULL UNIQUE,
 		password_hash VARCHAR(255) NOT NULL, real_name VARCHAR(64) NOT NULL,
@@ -178,9 +166,7 @@ func TestTicketRepo_Update(t *testing.T) {
 	}
 	requireNoErr(t, db.Create(ticket).Error)
 
-	ticket.Title = "新标题"
-	ticket.Description = "新描述"
-	err := repo.Update(context.Background(), ticket)
+	_, err := repo.Update(context.Background(), ticket, map[string]any{"title": "新标题"})
 	if err != nil {
 		t.Fatalf("期望无错误, got %v", err)
 	}
@@ -189,6 +175,12 @@ func TestTicketRepo_Update(t *testing.T) {
 	db.First(&updated, ticket.ID)
 	if updated.Title != "新标题" {
 		t.Errorf("期望 Title='新标题', got '%s'", updated.Title)
+	}
+	requireNoErr(t, db.Model(&model.Ticket{}).Where("id = ?", ticket.ID).Update("status", model.TicketStatusClosed).Error)
+	rows, err := repo.Update(context.Background(), &updated, map[string]any{"title": "过时编辑"})
+	requireNoErr(t, err)
+	if rows != 0 {
+		t.Fatalf("已关闭工单不应被过时编辑更新，实际 %d 行", rows)
 	}
 }
 
@@ -204,7 +196,7 @@ func TestTicketRepo_UpdateStatus(t *testing.T) {
 	}
 	requireNoErr(t, db.Create(ticket).Error)
 
-	rows, err := repo.UpdateStatus(context.Background(), ticket.ID, int(ticket.Status), 2) // 待处理 → 处理中 (CAS)
+	rows, err := repo.UpdateStatus(context.Background(), ticket, 2) // 待处理 → 处理中 (CAS)
 	if err != nil {
 		t.Fatalf("期望无错误, got %v", err)
 	}
