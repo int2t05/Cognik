@@ -2,6 +2,7 @@
 # 用法：make help
 
 .PHONY: help dev dev-server dev-web dev-db dev-ai dev-stop dev-clean build server-build web-build rerank-model
+.PHONY: test test-unit lint
 
 # 默认配置
 GO_CMD    := go
@@ -86,7 +87,7 @@ rerank-model: ## 下载重排序模型（仅需一次）
 # ============================================
 
 test: ## 运行后端测试（需要 PostgreSQL + pgvector）
-	cd server && $(GO_CMD) test ./test/... -v -tags=integration -p 1
+	cd server && $(GO_CMD) test -v -tags=integration -p 1 ./cmd/... ./internal/... ./test/...
 
 test-unit: ## 运行前端单元测试
 	cd web && $(NPM_CMD) test
