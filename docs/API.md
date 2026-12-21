@@ -418,7 +418,7 @@ Content-Type: multipart/form-data
 | `PUT /api/v1/portal/threads/:id/messages/:message_id/feedback` | 更新当前用户对已完成回答的反馈。请求体为 `{"feedback":1}`。取值 0 为撤销，1 为有帮助，2 为无帮助。 |
 | `GET /api/v1/portal/threads/:id/tool-calls` | 读取当前会话的工具执行记录。首屏（after_id=0）附会话累计 model_usage，后续页省略，不逐页相加。可传 `after_id` 和 `limit`，默认每页 20 条，最多 100 条。 |
 
-会话字段为 `id`、`user_id`、`title`、`created_at`、`updated_at`。接口采用通用 `{ "code": 0, "message": "success", "data": ... }` 响应结构。
+会话字段为 `id`、`user_id`、`library_id`、`title`、`created_at`、`updated_at`。接口采用通用 `{ "code": 0, "message": "success", "data": ... }` 响应结构。
 
 消息字段为 `id`、`thread_id`、`role`、`parts`、`status`、`error`、`created_at`、`feedback` 和 `last_seq`。有有效知识库检索样本的回复还包含 `retrieval_confidence`。`last_seq` 是快照覆盖的最后一个流事件序号，初始为 -1。`parts` 为序列化的 JSON 数组，元素类型包括 `text`、`reasoning`、`tool_call`、`tool_result`。处理状态包括 `generating`、`completed`、`failed` 和 `cancelled`。
 
@@ -429,6 +429,8 @@ Content-Type: multipart/form-data
 每条回答保留一份反馈，可以修改或撤销。相同请求可重复提交。提问、未完成的回复或不属于当前会话的消息返回未找到。
 
 工具记录按 ID 递增分页。响应含 `items` 和 `next_after_id`，后一字段为 `null` 时已到末页。记录含回复 ID、工具名称、内部调用标识及父调用标识、状态、开始与结束时间。状态包括运行中、成功、失败、拒绝、取消和中断。未注册的工具统一显示为 `unknown`。审计条目只保留上述字段，工具参数、提供方标识、工具输出和错误正文由该接口省略。
+
+会话详情与断线续传的可机读子集见 [OpenAPI](contracts/openapi.yaml)，兼容性要求见[通信协议](contracts/README.md)。
 
 ### 发送、续传与取消
 

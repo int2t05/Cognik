@@ -131,6 +131,7 @@ Makefile                        # local dev, test, build and image commands
 
 | Doc | Purpose |
 |------|---------|
+| [Design and development](docs/README.md) | Architecture decisions, contracts and parallel development workflow |
 | [PRD.md](docs/PRD.md) | Product scope, scenarios and boundaries |
 | [ROADMAP.md](docs/ROADMAP.md) | Product milestones and trade-offs |
 | [TECH.md](docs/TECH.md) | Architecture, module map, data ownership, permissions, config and observability |

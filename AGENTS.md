@@ -2,6 +2,8 @@
 
 > AI 编程代理与开发者的项目上下文。只保留高频约定；详细设计以 `docs/` 为准。
 
+领取任务先读[文档导航](docs/README.md)。涉及并行子代理、工作树隔离、冲突或交接时，按[开发工作流](docs/engineering/workflow.md)划分唯一写入范围并复核整合结果。
+
 ## 1. 项目概览
 
 Cognik 是私有部署的 Agentic RAG 知识库平台：自建 Go RAG 引擎与 Agent（不用 LangChain），支持智能问答、Turbo 自动补库、知识库、工单、RBAC。

@@ -129,6 +129,7 @@ Makefile                        # 本地开发、测试、构建与镜像命令
 
 | 文档 | 用途 |
 |------|------|
+| [设计与开发导航](docs/README.md) | 架构决策、模块协议和并行子代理工作流 |
 | [PRD.md](docs/PRD.md) | 产品边界、使用场景与约束 |
 | [ROADMAP.md](docs/ROADMAP.md) | 产品里程碑与架构取舍 |
 | [TECH.md](docs/TECH.md) | 系统架构、模块职责、数据归属、权限、配置与可观测性 |
