@@ -3,7 +3,7 @@
  *  供页面写入 SWR key 触发服务端过滤。清除按钮立即生效。
  *  仅在事件处理器中 setState；防抖回调在 setTimeout 内（异步，不触发级联渲染）。 */
 import { IconButton } from '@/components/ui/icon-button';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useState } from 'react';
 import { useTranslations } from 'next-intl';
 import { Search, X } from 'lucide-react';
 import { Input } from '@/components/ui/input';
@@ -25,23 +25,19 @@ export function ListSearchInput({ value, onDebouncedChange, placeholder, classNa
   const t = useTranslations();
   const ph = placeholder ?? t('common.search');
   const [text, setText] = useState(value);
-  // ref 稳定回调引用，避免调用方传未记忆化内联函数导致防抖计时器在父组件重渲染时重置
-  const cbRef = useRef(onDebouncedChange);
-  cbRef.current = onDebouncedChange;
-  // 记录上次 value，区分「text 变化(用户输入)」与「value 外部重置」两种 effect 触发源
-  const prevValue = useRef(value);
+  const [previousValue, setPreviousValue] = useState(value);
+  const notify = useEffectEvent(onDebouncedChange);
+
+  // 清空筛选等外部赋值需要同步输入框。
+  if (value !== previousValue) {
+    setPreviousValue(value);
+    setText(value);
+  }
 
   useEffect(() => {
-    // value 外部重置（如重置筛选按钮）：同步输入框，不回传旧 text 避免循环
-    if (value !== prevValue.current && value !== text) {
-      prevValue.current = value;
-      setText(value);
-      return;
-    }
-    prevValue.current = value;
     // 用户输入：text 变化后延迟回传；与外部 value 已一致时跳过（避免回环）
     if (text === value) return;
-    const timer = setTimeout(() => cbRef.current(text), delay);
+    const timer = setTimeout(() => notify(text), delay);
     return () => clearTimeout(timer);
   }, [text, value, delay]);
 

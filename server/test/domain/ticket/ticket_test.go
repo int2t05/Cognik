@@ -13,13 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"cognik/internal/domain/system/audit"
 	"cognik/internal/domain/ticket"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/infra/middleware"
 	"cognik/internal/infra/runtime"
 	"cognik/internal/shared/dto/request"
 	"cognik/internal/shared/model"
+	"cognik/test/shared/dbutil"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -34,20 +34,7 @@ type handlerTestEnv struct {
 
 func setupTicketHandlerTest(t *testing.T) *handlerTestEnv {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
-
-	dbCfg := config.DatabaseConfig{
-		Host: "localhost", Port: 5432, User: "cognik", Password: "cognik_dev",
-		DBName: "cognik_test", SSLMode: "disable",
-	}
-	db, err := database.Init(dbCfg)
-	if err != nil {
-		t.Fatalf("初始化数据库失败: %v", err)
-	}
-
-	if err := database.AutoMigrate(db, 1536); err != nil {
-		t.Fatalf("AutoMigrate 失败: %v", err)
-	}
+	db := dbutil.Open(t)
 
 	// 建表
 	db.Exec(`CREATE TABLE IF NOT EXISTS users (
@@ -77,7 +64,7 @@ func setupTicketHandlerTest(t *testing.T) *handlerTestEnv {
 		ON CONFLICT (id) DO NOTHING`)
 
 	ticketRepo := ticket.NewTicketRepo(db)
-	ticketSvc := ticket.NewTicketService(ticketRepo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	ticketSvc := ticket.NewTicketService(ticketRepo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	ticketH := ticket.NewTicketHandler(ticketSvc)
 
 	r := gin.New()
@@ -305,7 +292,10 @@ func TestTicketHandler_CreateKnowledgeCandidate(t *testing.T) {
 	)`)
 	env.db.Exec("DELETE FROM knowledge_articles")
 	env.db.Exec("DELETE FROM knowledge_bases")
-	env.db.Exec(`INSERT INTO knowledge_bases (id, name, rag_workspace_slug, created_by) VALUES (1, '候选测试库', 'kb-candidate', 1)`)
+	requireNoErr(t, env.db.Create(&model.KnowledgeBase{
+		ID: 1, Name: "候选测试库", RAGWorkspaceSlug: "kb-candidate",
+		EmbeddingModel: "fixture", VectorDimension: 1536, CreatedBy: 1,
+	}).Error)
 
 	id := createHandlerTicket(t, env.db, &model.Ticket{
 		TicketNo: "TK-20260609-H010", UserID: 1, Title: "测试申告标题",

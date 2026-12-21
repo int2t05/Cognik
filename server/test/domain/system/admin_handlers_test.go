@@ -10,9 +10,8 @@ import (
 
 	"cognik/internal/domain/system/audit"
 	"cognik/internal/domain/system/dashboard"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/infra/middleware"
+	"cognik/test/shared/dbutil"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -20,20 +19,7 @@ import (
 
 func setupAdminTestDB(t *testing.T) (*gin.Engine, *gorm.DB) {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
-
-	cfg := config.DatabaseConfig{
-		Host: "localhost", Port: 5432, User: "cognik", Password: "cognik_dev",
-		DBName: "cognik_test", SSLMode: "disable",
-	}
-	db, err := database.Init(cfg)
-	if err != nil {
-		t.Fatalf("初始化数据库失败: %v", err)
-	}
-
-	if err := database.AutoMigrate(db, 1536); err != nil {
-		t.Fatalf("AutoMigrate 失败: %v", err)
-	}
+	db := dbutil.Open(t)
 
 	db.Exec(`CREATE TABLE IF NOT EXISTS tickets (
 		id BIGSERIAL PRIMARY KEY, ticket_no VARCHAR(32), user_id BIGINT,
@@ -77,9 +63,9 @@ func TestDashboardHandler_GetStats(t *testing.T) {
 	db.Exec("DELETE FROM tickets")
 	db.Exec("DELETE FROM chat_sessions")
 	db.Exec("DELETE FROM knowledge_articles")
-	db.Exec("INSERT INTO tickets (id, ticket_no, user_id, title, status, created_at) VALUES (1, 'TK-001', 1, 'Test', 1, NOW())")
-	db.Exec("INSERT INTO chat_sessions (id, user_id, kb_id, question, answer, confidence, created_at) VALUES (1, 1, 1, 'Q', 'A', 0.9, NOW())")
-	db.Exec("INSERT INTO knowledge_articles (id, kb_id, question, answer, status, created_at) VALUES (1, 1, 'Q', 'A', 4, NOW())")
+	db.Exec("INSERT INTO tickets (ticket_no, user_id, title, description, contact_phone, status, created_at, updated_at) VALUES ('TK-001', 1, 'Test', 'Test', '13800000001', 1, NOW(), NOW())")
+	db.Exec("INSERT INTO chat_sessions (user_id, kb_id, question, answer, confidence, created_at) VALUES (1, 1, 'Q', 'A', 0.9, NOW())")
+	db.Exec("INSERT INTO knowledge_articles (kb_id, title, content, status, created_at, updated_at) VALUES (1, 'Q', 'A', 4, NOW(), NOW())")
 
 	dashboardSvc := dashboard.NewDashboardService(dashboard.NewDashboardRepo(db))
 	h := dashboard.NewDashboardHandler(dashboardSvc)
@@ -135,7 +121,7 @@ func TestAuditHandler_List(t *testing.T) {
 	r, db := setupAdminTestDB(t)
 
 	db.Exec("DELETE FROM audit_logs")
-	db.Exec("INSERT INTO audit_logs (id, operator_id, action, target_type, created_at) VALUES (1, 1, 'ticket:create', 'ticket', NOW())")
+	db.Exec("INSERT INTO audit_logs (operator_id, action, target_type, created_at) VALUES (1, 'ticket.create', 'ticket', NOW())")
 
 	auditSvc := audit.NewAuditService(audit.NewAuditRepo(db))
 	h := audit.NewAuditHandler(auditSvc)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"cognik/internal/domain/system/audit"
 	"cognik/internal/domain/user/account"
@@ -134,6 +135,9 @@ func (s *RoleService) Update(ctx context.Context, id int64, name, description st
 
 	if err := validatePermissions(permissions); err != nil {
 		return err
+	}
+	if role.Name == model.RoleNameAdmin && (name != role.Name || !slices.Contains(permissions, PermUserManage)) {
+		return AppError{Code: errcode.ErrForbidden, Message: "系统管理员必须保留角色名称和用户管理权限"}
 	}
 
 	exists, err := s.repo.ExistsByName(ctx, name, id)

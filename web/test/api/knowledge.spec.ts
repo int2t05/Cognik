@@ -23,19 +23,6 @@ test.describe('知识库 API', () => {
     token = auth.accessToken;
   });
 
-  /** 从列表中按名称查找 KB ID */
-  async function findKbId(request: APIRequestContext, name: string): Promise<number> {
-    const res = await request.get(`${API_URL}/api/v1/admin/knowledge-bases`, {
-      headers: getAuthHeaders(token),
-    });
-    const json = await res.json();
-    if (json.code === 0 && Array.isArray(json.data)) {
-      const match = json.data.find((kb: { name: string }) => kb.name === name);
-      return match?.id || 0;
-    }
-    return 0;
-  }
-
   /** 获取任意存在的 KB ID */
   async function getAnyKbId(request: APIRequestContext): Promise<number> {
     const res = await request.get(`${API_URL}/api/v1/admin/knowledge-bases`, {

@@ -11,7 +11,7 @@ export function getUserList(page: number, keyword?: string) {
   if (keyword) url += `&keyword=${encodeURIComponent(keyword)}`;
   return apiFetchPage<User>(url);
 }
-export function getUserDetail(id: number) { return apiFetch<User>(`/api/v1/admin/users/${id}`); }
+export function getUserDetail(id: number) { return apiFetch<User & { role_ids: number[] }>(`/api/v1/admin/users/${id}`); }
 export function createUser(data: Record<string, unknown>) { return apiFetch<null>('/api/v1/admin/users', { method: 'POST', body: JSON.stringify(data) }); }
 export function updateUser(id: number, data: Record<string, unknown>) { return apiFetch<null>(`/api/v1/admin/users/${id}`, { method: 'PUT', body: JSON.stringify(data) }); }
 export function freezeUser(id: number) { return apiFetch<null>(`/api/v1/admin/users/${id}/freeze`, { method: 'PATCH' }); }

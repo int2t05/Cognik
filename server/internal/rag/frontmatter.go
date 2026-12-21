@@ -40,7 +40,8 @@ func ParseFrontmatter(content string) (map[string]string, string) {
 		val := strings.TrimSpace(line[idx+1:])
 		fm[key] = val
 	}
-	body := strings.TrimSpace(rest[end+5:]) // 跳过 "\n---\n"
+	// 截到关闭分隔符之后，分隔符位于文件末尾时也不会越界。
+	body := strings.TrimSpace(rest[end+len("\n---"):])
 	return fm, body
 }
 

@@ -13,9 +13,8 @@ import (
 
 	"cognik/internal/domain/system/audit"
 	"cognik/internal/domain/user/role"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/shared/model"
+	"cognik/test/shared/dbutil"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/datatypes"
@@ -24,24 +23,9 @@ import (
 
 var roleHandlerDB *gorm.DB
 
-func init() {
-	cfg := config.DatabaseConfig{
-		Host:     "localhost",
-		Port:     5432,
-		User:     "cognik",
-		Password: "cognik_dev",
-		DBName:   "cognik_test",
-		SSLMode:  "disable",
-	}
-	db, err := database.Init(cfg)
-	if err != nil {
-		panic(err)
-	}
-	roleHandlerDB = db
-}
-
 func setupRoleHandler(t *testing.T) *role.RoleHandler {
 	t.Helper()
+	roleHandlerDB = dbutil.Open(t)
 	repo := role.NewRoleRepo(roleHandlerDB)
 	menuRepo := role.NewMenuRepo(roleHandlerDB)
 	auditRepo := audit.NewAuditRepo(roleHandlerDB)

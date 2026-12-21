@@ -4,7 +4,7 @@
 //
 // 评估管道：真实 pgvector 向量检索 + gse BM25 检索 → RRF 混合融合。
 // 指标：Recall@5, Recall@10, MRR, nDCG@10(二值相关性)。
-// 依赖：PostgreSQL+pgvector(cognik_test DB)+ DashScope embedding(.env 配置)。
+// 依赖：专用 PostgreSQL 测试库 cognik_benchmark、pgvector 和 Embedding 服务。
 // 数据集：BEIR SciFact 官方(5183 文档 + test 查询),首次运行自动下载缓存。
 //
 // 运行：cd server && go test ./benchmark/scifact/... -v -tags=integration -run Benchmark -p 1 -timeout 1800s
@@ -17,6 +17,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"cognik/internal/domain/knowledge"
 	"cognik/internal/infra/adapter"
@@ -30,8 +31,8 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// 测试数据库 DSN(可被环境变量覆盖)。
-const benchDSN = "host=localhost port=5432 user=cognik password=cognik_dev dbname=cognik_test sslmode=disable"
+// 基准使用专用数据库，避免与 API 和业务域测试竞争资源。
+const benchDSN = "host=127.0.0.1 port=5432 user=cognik password=cognik_dev dbname=cognik_benchmark sslmode=disable"
 
 // benchEmbedDim 向量维度(DashScope text-embedding-v2 = 1536)。
 const benchEmbedDim = 1536
@@ -65,27 +66,40 @@ func TestBenchmarkRAG_SciFact(t *testing.T) {
 	// ── Phase 3: DB 初始化 ──
 	db, err := gorm.Open(postgres.Open(benchDSN), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
-		t.Skipf("连接 cognik_test 失败(%v),跳过", err)
+		t.Fatalf("连接专用基准库 cognik_benchmark 失败: %v", err)
 	}
-	db.Exec("DROP TABLE IF EXISTS knowledge_chunks CASCADE")
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("关闭基准数据库连接失败: %v", err)
+		}
+	})
 	if err := database.AutoMigrate(db, benchEmbedDim); err != nil {
 		t.Fatalf("AutoMigrate 失败: %v", err)
 	}
-	db.Exec("DELETE FROM knowledge_chunks")
-	db.Exec("DELETE FROM knowledge_articles")
-	db.Exec("DELETE FROM knowledge_bases")
 
 	// ── Phase 4: 创建 KB + 文章 ──
+	repo := knowledge.NewKnowledgeRepo(db)
 	kb := model.KnowledgeBase{
-		Name:            "SciFact-Full",
-		EmbeddingModel:  embModel,
-		VectorDimension: benchEmbedDim,
-		RAGWorkspaceSlug: "scifact-full",
+		Name:             "SciFact-Full",
+		EmbeddingModel:   embModel,
+		VectorDimension:  benchEmbedDim,
+		RAGWorkspaceSlug: fmt.Sprintf("scifact-%d", time.Now().UnixNano()),
 	}
 	if err := db.Create(&kb).Error; err != nil {
 		t.Fatalf("创建 KB 失败: %v", err)
 	}
 	kbID := kb.ID
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := repo.DeleteKB(cleanupCtx, kbID); err != nil {
+			t.Errorf("清理本次基准的知识库 %d 失败: %v", kbID, err)
+		}
+	})
 
 	// 插入全部文档(status=4 Published),记录 docID→articleID 映射
 	docToArticle := make(map[string]int64, len(docs))
@@ -119,7 +133,7 @@ func TestBenchmarkRAG_SciFact(t *testing.T) {
 	}
 
 	t.Logf("向量化 %d 篇文档(串行,避免 API 限流,约 15-20 分钟)...", len(docs))
-	embClient := adapter.NewOpenAIEmbeddingClient(embBase, embKey, embModel, 120*time.Second)
+	embClient := adapter.NewOpenAIEmbeddingClient(embBase, embKey, embModel, benchEmbedDim, 120*time.Second)
 	embedder := rag.NewEmbedder(embClient, 20)
 	chunker := rag.NewChunker(2000, 0)
 	success, fail := 0, 0
@@ -148,6 +162,9 @@ func TestBenchmarkRAG_SciFact(t *testing.T) {
 			fail++
 			continue
 		}
+		if err := repo.CompleteArticleProcessing(t.Context(), artID, utf8.RuneCountInString(content), len(vecChunks)); err != nil {
+			t.Fatalf("完成文章 %d 的索引失败: %v", artID, err)
+		}
 		success++
 		if (i+1)%500 == 0 {
 			t.Logf("  已向量化 %d/%d", i+1, len(docs))
@@ -156,11 +173,15 @@ func TestBenchmarkRAG_SciFact(t *testing.T) {
 	t.Logf("向量化完成(成功 %d, 失败 %d)", success, fail)
 
 	// ── Phase 6: BM25 索引 ──
-	repo := knowledge.NewKnowledgeRepo(db)
 	segmenter := rag.NewGseSegmenter()
+	defer segmenter.Close()
 	bm25 := rag.NewBM25Retriever(segmenter, 30*time.Minute)
-	knowledge.RebuildBM25ForKB(repo, store, bm25, kbID)
-	t.Logf("BM25 索引重建完成 (%d docs)", len(docs))
+	bm25Docs, err := repo.PublishedBM25Documents(context.Background(), kbID)
+	if err != nil {
+		t.Fatalf("读取 BM25 评估分块失败: %v", err)
+	}
+	bm25.BuildIndex(kbID, bm25Docs)
+	t.Logf("BM25 索引构建完成 (%d chunks)", len(bm25Docs))
 
 	vectorRetriever := rag.NewVectorRetriever(embedder, store)
 

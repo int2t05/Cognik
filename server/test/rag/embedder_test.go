@@ -3,10 +3,16 @@ package rag_test
 import (
 	"context"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"cognik/internal/infra/adapter"
 	"cognik/internal/rag"
+
+	"github.com/stretchr/testify/require"
 )
 
 // =============================================================================
@@ -17,6 +23,118 @@ type mockEmbeddingClient struct {
 	embeddings map[string][]float32 // text → embedding
 	dimension  int
 	failCount  int // 失败调用次数（-1 表示永不失败）
+}
+
+// TestEmbedder_HotReloadSkipsOldCache 验证客户端切换后读取新的查询向量。
+func TestEmbedder_HotReloadSkipsOldCache(t *testing.T) {
+	embedder := rag.NewEmbedder(&mockEmbeddingClient{
+		embeddings: map[string][]float32{"查询": {1, 0}}, dimension: 2,
+	}, 20)
+	embedder.SetQueryCache(time.Minute, 10)
+	_, _, err := embedder.Embed(t.Context(), []string{"查询"}, "model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	embedder.SetClient(&mockEmbeddingClient{
+		embeddings: map[string][]float32{"查询": {0, 1}}, dimension: 2,
+	})
+	result, _, err := embedder.Embed(t.Context(), []string{"查询"}, "model")
+	if err != nil || len(result) != 1 || len(result[0]) != 2 || result[0][1] != 1 {
+		t.Fatalf("应使用新客户端的向量，得到 %v，错误 %v", result, err)
+	}
+}
+
+type pendingEmbeddingClient struct {
+	calls   atomic.Int32
+	cancels atomic.Int32
+	release chan struct{}
+}
+
+func (c *pendingEmbeddingClient) CreateEmbeddings(ctx context.Context, _ adapter.EmbeddingRequest) (*adapter.EmbeddingResponse, error) {
+	c.calls.Add(1)
+	select {
+	case <-ctx.Done():
+		c.cancels.Add(1)
+		return nil, ctx.Err()
+	case <-c.release:
+		return &adapter.EmbeddingResponse{Embeddings: [][]float32{{1, 0}}, Dimension: 2}, nil
+	}
+}
+
+func TestEmbedderSharesColdQueryAndIsolatesCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := &pendingEmbeddingClient{release: make(chan struct{})}
+		release := sync.OnceFunc(func() { close(client.release) })
+		defer release()
+		embedder := rag.NewEmbedder(client, 20)
+		embedder.SetQueryCache(time.Minute, 10)
+		type queryResult struct {
+			vectors [][]float32
+			dim     int
+			err     error
+		}
+		query := func(ctx context.Context) <-chan queryResult {
+			done := make(chan queryResult, 1)
+			go func() {
+				vectors, dim, err := embedder.Embed(ctx, []string{"查询"}, "model")
+				done <- queryResult{vectors, dim, err}
+			}()
+			return done
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		leader := query(ctx)
+		synctest.Wait()
+		var followers [7]<-chan queryResult
+		for i := range followers {
+			followers[i] = query(t.Context())
+		}
+		synctest.Wait()
+		require.EqualValues(t, 1, client.calls.Load())
+		cancel()
+		require.ErrorIs(t, (<-leader).err, context.Canceled)
+		synctest.Wait()
+		require.Zero(t, client.cancels.Load())
+		release()
+
+		first := <-followers[0]
+		require.NoError(t, first.err)
+		require.Equal(t, 2, first.dim)
+		first.vectors[0][0] = 9
+		for _, done := range followers[1:] {
+			result := <-done
+			require.NoError(t, result.err)
+			require.Equal(t, [][]float32{{1, 0}}, result.vectors)
+		}
+		require.Equal(t, [][]float32{{1, 0}}, (<-query(t.Context())).vectors)
+		require.EqualValues(t, 1, client.calls.Load())
+	})
+}
+
+func TestEmbedderCancelsSharedQueryWhenNoCallerRemains(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := &pendingEmbeddingClient{release: make(chan struct{})}
+		embedder := rag.NewEmbedder(client, 20)
+		embedder.SetQueryCache(time.Minute, 10)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := embedder.Embed(ctx, []string{"查询"}, "model")
+			done <- err
+		}()
+		synctest.Wait()
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+		synctest.Wait()
+		require.EqualValues(t, 1, client.cancels.Load())
+
+		close(client.release)
+		vectors, _, err := embedder.Embed(t.Context(), []string{"查询"}, "model")
+		require.NoError(t, err)
+		require.Equal(t, [][]float32{{1, 0}}, vectors)
+		require.EqualValues(t, 2, client.calls.Load())
+	})
 }
 
 func (m *mockEmbeddingClient) CreateEmbeddings(ctx context.Context, req adapter.EmbeddingRequest) (*adapter.EmbeddingResponse, error) {

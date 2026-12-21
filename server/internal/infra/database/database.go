@@ -4,6 +4,7 @@ package database
 import (
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -19,11 +20,13 @@ import (
 // Init 初始化数据库连接，DSN 使用 URL 格式以处理密码中特殊字符。
 // 启动时连接失败支持指数退避重试（默认 5 次），避免 DB 未就绪即退出。
 func Init(cfg config.DatabaseConfig) (*gorm.DB, error) {
-	dsn := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=%s",
-		url.PathEscape(cfg.User),
-		url.QueryEscape(cfg.Password),
-		cfg.Host, cfg.Port, cfg.DBName, cfg.SSLMode,
-	)
+	dsn := (&url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(cfg.User, cfg.Password),
+		Host:     net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)),
+		Path:     "/" + cfg.DBName,
+		RawQuery: url.Values{"sslmode": {cfg.SSLMode}}.Encode(),
+	}).String()
 
 	// SSL 模式为 require 时降低日志级别，避免 SQL 泄露
 	logLevel := logger.Info

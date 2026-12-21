@@ -5,32 +5,18 @@ package chat_test
 
 import (
 	"context"
-	"strconv"
 	"testing"
 
 	"cognik/internal/domain/system/message"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/shared/model"
+	"cognik/test/shared/dbutil"
 
 	"gorm.io/gorm"
 )
 
 func setupMessageTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	port, _ := strconv.Atoi(getEnv("TEST_DB_PORT", "5432"))
-	db, err := database.Init(config.DatabaseConfig{
-		Host: getEnv("TEST_DB_HOST", "localhost"), Port: port,
-		User: getEnv("TEST_DB_USER", "cognik"), Password: getEnv("TEST_DB_PASSWORD", "cognik_dev"),
-		DBName: getEnv("TEST_DB_NAME", "cognik_test"), SSLMode: getEnv("TEST_DB_SSLMODE", "disable"),
-	})
-	if err != nil {
-		t.Fatalf("连接测试数据库失败: %v", err)
-	}
-
-	if err := database.AutoMigrate(db, 1536); err != nil {
-		t.Fatalf("AutoMigrate 失败: %v", err)
-	}
+	db := dbutil.Open(t)
 	db.Exec(`CREATE TABLE IF NOT EXISTS messages (
 		id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, type VARCHAR(32) NOT NULL,
 		related_type VARCHAR(32), related_id BIGINT, title VARCHAR(255) NOT NULL,

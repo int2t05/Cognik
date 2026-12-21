@@ -22,7 +22,7 @@ const (
 	retryBaseDelay    = 500 * time.Millisecond
 )
 
-// retryableError 可重试错误（HTTP 429/503）。
+// retryableError 标记配额限制或上游临时故障。
 type retryableError struct {
 	statusCode int
 	body       string
@@ -33,7 +33,7 @@ func (e *retryableError) Error() string {
 }
 
 // doHTTPRequest 发送 HTTP 请求并返回响应体（供 Embedding 客户端复用）。
-// 返回 retryableError 以便复用方识别 429/503。
+// 返回 retryableError 以便复用方识别配额限制和上游临时故障。
 func doHTTPRequest(ctx context.Context, baseURL, apiKey, path string, jsonBody []byte, client *http.Client) ([]byte, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+path, bytes.NewReader(jsonBody))
 	if err != nil {
@@ -55,7 +55,8 @@ func doHTTPRequest(ctx context.Context, baseURL, apiKey, path string, jsonBody [
 		return nil, fmt.Errorf("读取响应失败: %w", err)
 	}
 
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		return nil, &retryableError{statusCode: resp.StatusCode, body: string(respBody)}
 	}
 	if resp.StatusCode != http.StatusOK {

@@ -1,9 +1,10 @@
 'use client';
+import { getRoleOptions } from '@/lib/api/role';
 import useSWR from 'swr';
 import { useState, useMemo } from 'react';
 import { useTranslations } from 'next-intl';
 import { PageTitle } from '@/components/shared/PageTitle';
-import { getKBList, createKB, updateKB, deleteKB } from '@/lib/api/knowledge';
+import { type KB, getKBList, createKB, updateKB, deleteKB } from '@/lib/api/knowledge';
 import { getLLMInfo } from '@/lib/api/llm_config';
 import { IconButton } from '@/components/ui/icon-button';
 import { Input } from '@/components/ui/input';
@@ -32,8 +33,12 @@ export default function KnowledgeListPage() {
   }, [llmInfo]);
   const [showCreate, setShowCreate] = useState(false);
   const [editId, setEditId] = useState<number | null>(null);
+  const { data: roles } = useSWR(showCreate && !editId ? 'kb-role-options' : null, getRoleOptions);
+  const [organization, setOrganization] = useState('');
+
   const [kbName, setKbName] = useState('');
   const [kbDesc, setKbDesc] = useState('');
+  const [textOnly, setTextOnly] = useState(false);
   const [kbEmbeddingModel, setKbEmbeddingModel] = useState('');
   const [saving, setSaving] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<number | null>(null);
@@ -43,18 +48,18 @@ export default function KnowledgeListPage() {
   const handleSave = async () => {
     if (!kbName.trim()) { toast.error(t('kb.fillName')); return; }
     setSaving(true);
-    const payload = { name: kbName, description: kbDesc, embedding_model: kbEmbeddingModel || undefined };
+    const payload = { organization_id: !editId && organization ? Number(organization) : undefined, name: kbName, description: kbDesc, text_only: textOnly, embedding_model: textOnly ? undefined : kbEmbeddingModel || undefined };
     try {
       if (editId) { await updateKB(editId, payload); toast.success(t('common.updated')); }
       else { await createKB(payload); toast.success(t('common.created')); }
-      setShowCreate(false); setEditId(null); setKbName(''); setKbDesc(''); setKbEmbeddingModel('');
+      setShowCreate(false); setEditId(null); setKbName(''); setKbDesc(''); setKbEmbeddingModel(''); setTextOnly(false); setOrganization('');
       mutate();
     } catch (err: unknown) { toast.error(translateError(err, t, t('common.saveFailed'))); }
     finally { setSaving(false); }
   };
 
-  const openEdit = (kb: { id: number; name: string; description: string; embedding_model: string }) => {
-    setEditId(kb.id); setKbName(kb.name); setKbDesc(kb.description || ''); setKbEmbeddingModel(kb.embedding_model || ''); setShowCreate(true);
+  const openEdit = (kb: KB) => {
+    setTextOnly(kb.text_only); setEditId(kb.id); setKbName(kb.name); setKbDesc(kb.description || ''); setKbEmbeddingModel(kb.embedding_model || ''); setShowCreate(true);
   };
 
   const handleDelete = async () => {
@@ -75,7 +80,7 @@ export default function KnowledgeListPage() {
         <PageTitle className="mb-0">{t('kb.title')}</PageTitle>
         <div className="flex items-center gap-3">
           <ListSearchInput value={keyword} onDebouncedChange={(v) => { setKeyword(v); }} placeholder={t('kb.searchPlaceholder')} />
-          <IconButton label={t('kb.newKb')} onClick={() => { setEditId(null); setKbName(''); setKbDesc(''); setKbEmbeddingModel(''); setShowCreate(true); }}><BookPlus /></IconButton>
+          <IconButton label={t('kb.newKb')} onClick={() => { setEditId(null); setKbName(''); setKbDesc(''); setKbEmbeddingModel(''); setTextOnly(false); setOrganization(''); setShowCreate(true); }}><BookPlus /></IconButton>
         </div>
       </div>
 
@@ -83,7 +88,7 @@ export default function KnowledgeListPage() {
 
       <div className="grid gap-4">
         {error ? null : !kbs ? <Loader2 className="animate-spin" /> : kbs.length === 0 ? (
-          <EmptyState icon={<BookOpen size={40} />} title={keyword ? t('kb.noMatch') : t('kb.empty')} description={keyword ? t('kb.noMatchDesc', { keyword }) : t('kb.emptyDesc')} action={keyword ? undefined : { label: t('kb.newKb'), icon: <BookPlus size={16} />, onClick: () => { setEditId(null); setKbName(''); setKbDesc(''); setKbEmbeddingModel(''); setShowCreate(true); } }} />
+          <EmptyState icon={<BookOpen size={40} />} title={keyword ? t('kb.noMatch') : t('kb.empty')} description={keyword ? t('kb.noMatchDesc', { keyword }) : t('kb.emptyDesc')} action={keyword ? undefined : { label: t('kb.newKb'), icon: <BookPlus size={16} />, onClick: () => { setEditId(null); setKbName(''); setKbDesc(''); setKbEmbeddingModel(''); setTextOnly(false); setOrganization(''); setShowCreate(true); } }} />
         ) : kbs.map((kb) => (
           <Card
             key={kb.id}
@@ -96,7 +101,7 @@ export default function KnowledgeListPage() {
           >
             <div>
               <h2 className="text-title font-semibold text-[var(--color-ink)] mb-1">{kb.name}</h2>
-              <p className="text-body text-[var(--color-text-muted-48)]">{kb.description || t('kb.noDesc')} · {t('kb.articleCount', { count: kb.article_count })}{kb.embedding_model ? ` · ${kb.embedding_model}` : ''}</p>
+              <p className="text-body text-[var(--color-text-muted-48)]">{kb.description || t('kb.noDesc')} · {t('kb.articleCount', { count: kb.article_count })}{kb.text_only ? ` · ${t('kb.textOnly')}` : kb.embedding_model ? ` · ${kb.embedding_model}` : ''}</p>
             </div>
             <div className="flex gap-2" onClick={(e) => e.stopPropagation()}>
               <IconButton label={t('common.edit')} onClick={() => openEdit(kb)}><Pencil /></IconButton>
@@ -111,9 +116,19 @@ export default function KnowledgeListPage() {
           <DialogHeader>
             <DialogTitle>{editId ? t('kb.editTitle') : t('kb.newKb')}</DialogTitle>
           </DialogHeader>
+          {!editId && <Field label={t('chat.organization')}>
+            <select className="w-full rounded border p-2" value={organization} onChange={e => { setOrganization(e.target.value); if (e.target.value) setTextOnly(true); }}>
+              <option value="">{t('chat.sharedLibrary')}</option>
+              {roles?.map(role => <option key={role.id} value={role.id}>{role.name}</option>)}
+            </select>
+          </Field>}
           <Field label={t('kb.fieldName')} required><Input value={kbName} onChange={(e) => setKbName(e.target.value)} /></Field>
           <Field label={t('kb.fieldDesc')}><Input value={kbDesc} onChange={(e) => setKbDesc(e.target.value)} /></Field>
-          <Field label={t('config.field.embedding_model')}>
+          <label className="flex items-center gap-2 text-body">
+            <input type="checkbox" disabled={!editId && !!organization} checked={textOnly} onChange={(event) => setTextOnly(event.target.checked)} />
+            {t('kb.textOnly')}
+          </label>
+          {!textOnly && <Field label={t('config.field.embedding_model')}>
             <Select value={kbEmbeddingModel} onValueChange={setKbEmbeddingModel}>
               <SelectTrigger aria-label={t('config.field.embedding_model')} className="w-full h-9 rounded-[var(--radius-pill)]">
                 <SelectValue placeholder={t('kb.defaultEmbedding')} />
@@ -125,7 +140,7 @@ export default function KnowledgeListPage() {
                 ))}
               </SelectContent>
             </Select>
-          </Field>
+          </Field>}
           <DialogFooter><IconButton size="lg" disabled={saving} onClick={handleSave}>{saving ? <Loader2 className="animate-spin" /> : <Save size={18} />}{t('common.save')}</IconButton></DialogFooter>
         </DialogContent>
       </Dialog>

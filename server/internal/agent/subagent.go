@@ -29,8 +29,8 @@ type SubAgent struct {
 type DispatchSubagentTool struct {
 	agents   map[string]*SubAgent
 	model    *ChatModelFactory // 动态获取 ChatModel（热切换安全）
-	registry *ToolRegistry    // 父 registry，用于 Subset 取子 Agent 工具
-	maxDepth int              // 递归深度上限（默认 3）
+	registry *ToolRegistry     // 父 registry，用于 Subset 取子 Agent 工具
+	maxDepth int               // 递归深度上限（默认 3）
 }
 
 // NewDispatchSubagentTool 创建 dispatch_subagent 工具。
@@ -61,7 +61,7 @@ func (d *DispatchSubagentTool) Info() *llm.ToolInfo {
 	}
 }
 
-// Dispatch 立即返回 Task，后台 goroutine 跑子 Loop。
+// Dispatch 准备子任务，父循环发出派发确认后启动后台执行。
 func (d *DispatchSubagentTool) Dispatch(ctx context.Context, argsJSON string, emit EventSink) (*Task, error) {
 	var params struct {
 		Agent string `json:"agent"`
@@ -82,7 +82,7 @@ func (d *DispatchSubagentTool) Dispatch(ctx context.Context, argsJSON string, em
 	taskCtx, cancel := context.WithCancel(ctx)
 	task := newTask(taskKindSubagent, cancel)
 
-	go func() {
+	task.start = func() {
 		defer cancel() // 清理 taskCtx（幂等，与 task.Cancel 安全共存）
 		// 子 Agent fresh context：SystemMessage(instruction) + UserMessage(task)，不继承父对话。
 		messages := []*llm.Message{
@@ -107,8 +107,18 @@ func (d *DispatchSubagentTool) Dispatch(ctx context.Context, argsJSON string, em
 		}
 		innerLoop := NewLoop(d.model.GetModel, subRegistry, nil, sa.MaxStep, defaultMaxConsecutiveDispatch, "")
 		result, err := innerLoop.Run(taskCtx, messages, scopedEmit)
+		if taskCtx.Err() == nil {
+			status := TaskDone
+			if err != nil {
+				status = TaskFailed
+			}
+			if saveErr := recordTaskResult(taskCtx, task.ID, status, result); saveErr != nil {
+				task.markDone("", fmt.Errorf("保存子任务结果失败: %w", saveErr))
+				return
+			}
+		}
 		task.markDone(result, err)
-	}()
+	}
 
 	return task, nil
 }
@@ -142,37 +152,6 @@ func (d *DispatchSubagentTool) agentList() string {
 
 // 内置 SubAgent 定义。
 
-// ResearchSubAgent 只读探查子 Agent。
-var ResearchSubAgent = &SubAgent{
-	Name: "research",
-	Description: "Read-only exploration: locate files, inspect content, map directory structure without modifying anything. " +
-		"Use for: gathering context before a change, finding where code lives. " +
-		"Do NOT use for: writing/editing files, running commands — use coder for those.",
-	Instruction: `You are a read-only research assistant. Read files, search content, and list directories to gather information. You CANNOT write, edit, or execute commands.
-
-- Use when the main agent needs to locate files, inspect content, or explore a directory structure without modifying anything.
-- Do NOT use for: writing code, running commands, or any state-changing operation.
-- Output: return a concise factual report of what you found (paths, key snippets, structure). Your final text is the return value to the main agent, not a user-facing message.`,
-	Tools:  []string{"read_file", "glob", "grep", "list_dir"},
-	MaxStep: 15,
-}
-
-// CoderSubAgent 读写操作子 Agent。
-var CoderSubAgent = &SubAgent{
-	Name: "coder",
-	Description: "Read/write/execute: run shell commands, edit files, create directories. " +
-		"Use for: applying changes, running scripts, file mutations. " +
-		"Do NOT use for: read-only exploration — use research for that.",
-	Instruction: `You are a coding assistant with read/write/execute access. Execute commands, edit files, create directories.
-
-- Use when the main agent needs to write or modify files, run shell commands, or perform state-changing operations.
-- Do NOT use for: read-only exploration (use the research subagent instead).
-- Before destructive commands (rm -rf, drop, force-push): confirm the target; prefer reversible operations (move aside) over deletion.
-- Output: return a concise report of what you changed and the result. Your final text is the return value to the main agent, not a user-facing message.`,
-	Tools:  []string{"bash", "read_file", "write_file", "edit_file", "mkdir", "glob", "grep", "list_dir"},
-	MaxStep: 15,
-}
-
 // DeepResearchSubAgent 深度网络调研子 Agent（提示词驱动）。
 var DeepResearchSubAgent = &SubAgent{
 	Name: "deep_research",
@@ -191,9 +170,9 @@ const deepResearchInstruction = `You are a deep research assistant. Search the w
 2. 搜索不信片段 — 搜索摘要不是证据。web_search 找到线索后，必须 web_fetch 抓取源页面确认内容，不靠 snippet 下结论。
 3. 对抗性验证 — 负面断言（"不存在/未发布/不支持"）必须尝试证否。搜不到 ≠ 不存在；无法证实或证伪的标记 UNVERIFIED。
 4. 源优先级 — 官方文档 > GitHub repo > 技术博客 > SEO 文章。不靠搜索排名排序结果；优先权威源，丢弃 SEO listicle 和重复内容。
-5. 引用在断言处 — 每个关键论断行内标注来源 [1]，frontmatter sources 维护编号→URL 映射。不是末尾 URL 堆砌。
+5. 引用在断言处 — 每个关键论断行内标注来源 [1]，正文末尾的 Sources 小节维护编号、标题与 URL。
 6. 区分事实与推断 — 明确区分"源说了什么"（事实）和"因此我认为"（推断）。推断标记为推断，不确定的标记 UNVERIFIED。
 7. 主线贯穿 — 一句研究主线贯穿全文，每个章节服务主线。不服务主线的发现砍掉，不因为"调研了就写"。
 8. 避坑清单 — 文章末尾列出负面发现（"X 有 Y 限制"/"Z 方案不适用于 W 场景"），每条带证据或证否痕迹。不只写正面推荐。
 
-产出格式：kb(action=create) 写入知识库时，正文用行内引用 [1][2]，frontmatter sources 含 url+title+accessed。文章自动发布进 RAG（下一轮 kb(search) 可召回），无需人工审核。`
+产出格式：kb(action=create) 保存调研草稿，正文含行内引用和 Sources 小节。草稿由管理员提交审核，通过后发布并建立检索索引。`

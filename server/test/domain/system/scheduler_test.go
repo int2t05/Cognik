@@ -11,50 +11,24 @@ import (
 	"testing"
 	"time"
 
+	"cognik/internal/domain/system/audit"
 	"cognik/internal/domain/ticket"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/infra/runtime"
 	"cognik/internal/shared/model"
+	"cognik/test/shared/dbutil"
 
 	"gorm.io/gorm"
 )
 
 var schedDB *gorm.DB
 
-func init() {
-	cfg := config.DatabaseConfig{
-		Host: "localhost", Port: 5432, User: "cognik", Password: "cognik_dev",
-		DBName: "cognik_test", SSLMode: "disable",
-	}
-	db, err := database.Init(cfg)
-	if err != nil {
-		panic(err)
-	}
-	schedDB = db
-}
-
 func setupSchedulerTest(t *testing.T) (*runtime.Scheduler, *model.User) {
 	t.Helper()
+	schedDB = dbutil.Open(t)
+	if err := schedDB.Exec(`SELECT setval(pg_get_serial_sequence('users', 'id'), COALESCE(MAX(id), 0) + 1, false) FROM users`).Error; err != nil {
+		t.Fatal(err)
+	}
 
-	schedDB.Exec(`CREATE TABLE IF NOT EXISTS users (
-		id BIGSERIAL PRIMARY KEY, username VARCHAR(64) NOT NULL UNIQUE,
-		password_hash VARCHAR(255) NOT NULL, real_name VARCHAR(64) NOT NULL,
-		phone VARCHAR(11) NOT NULL, email VARCHAR(128),
-		status SMALLINT NOT NULL DEFAULT 1, first_login BOOLEAN NOT NULL DEFAULT TRUE,
-		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-	)`)
-	schedDB.Exec(`CREATE TABLE IF NOT EXISTS tickets (
-		id BIGSERIAL PRIMARY KEY, ticket_no VARCHAR(32) NOT NULL UNIQUE,
-		user_id BIGINT NOT NULL, title VARCHAR(255) NOT NULL, description TEXT NOT NULL,
-		urgency SMALLINT NOT NULL, impact_scope SMALLINT DEFAULT 1,
-		affected_systems JSONB, contact_phone VARCHAR(11) NOT NULL, contact_email VARCHAR(128),
-		status SMALLINT NOT NULL DEFAULT 1, supplement_count SMALLINT NOT NULL DEFAULT 0,
-		chat_context JSONB, source SMALLINT NOT NULL DEFAULT 1,
-		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-	)`)
-
-	// 清理旧数据
 	schedDB.Exec("DELETE FROM ticket_records")
 	schedDB.Exec("DELETE FROM tickets")
 	schedDB.Exec("DELETE FROM users WHERE username LIKE 'sched_%'")
@@ -75,7 +49,7 @@ func setupSchedulerTest(t *testing.T) (*runtime.Scheduler, *model.User) {
 	}
 
 	ticketRepo := ticket.NewTicketRepo(schedDB)
-	ticketSvc := ticket.NewTicketService(ticketRepo, nil, runtime.NewGormTxManager(schedDB), nil, nil, nil)
+	ticketSvc := ticket.NewTicketService(ticketRepo, audit.NewAuditService(audit.NewAuditRepo(schedDB)), runtime.NewGormTxManager(schedDB), nil, nil, nil)
 	scheduler := runtime.NewScheduler(ticketSvc)
 
 	return scheduler, user

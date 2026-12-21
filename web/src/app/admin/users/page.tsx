@@ -5,7 +5,7 @@ import { useTranslations, useLocale } from 'next-intl';
 import { PageTitle } from '@/components/shared/PageTitle';
 import { ListSearchInput } from '@/components/shared/ListSearchInput';
 import { getUserList, createUser, updateUser, freezeUser, unfreezeUser, getUserDetail, batchDeleteUsers } from '@/lib/api/user';
-import { getRoleList } from '@/lib/api/role';
+import { getRoleOptions } from '@/lib/api/role';
 import { useBatchSelection } from '@/hooks/useBatchSelection';
 import { DataTable } from '@/components/ui/data-table';
 import { DataTablePagination } from '@/components/ui/data-table-pagination';
@@ -29,7 +29,7 @@ export default function UserListPage() {
   const [page, setPage] = useState(1);
   const [keyword, setKeyword] = useState('');
   const { data, error, mutate } = useSWR(`users-${page}-${keyword}`, () => getUserList(page, keyword), { keepPreviousData: true });
-  const { data: rolesData } = useSWR('role-list', () => getRoleList(1));
+  const { data: roles = [], error: rolesError } = useSWR('user-role-options', getRoleOptions);
   const items = data?.items || [];
 
   // 批量选择 — 使用共享 hook
@@ -45,8 +45,6 @@ export default function UserListPage() {
   const [form, setForm] = useState({ username: '', password: '', real_name: '', phone: '', email: '', role_ids: [] as number[] });
   const [saving, setSaving] = useState(false);
   const [confirmFreeze, setConfirmFreeze] = useState<{ id: number; username: string; freeze: boolean } | null>(null);
-  const roles = rolesData?.items || [];
-
   const isEmpty = !error && data && items.length === 0;
 
   const handleSave = async () => {
@@ -73,17 +71,16 @@ export default function UserListPage() {
 
   const openCreate = () => { setEditUser(null); setForm({ username: '', password: '', real_name: '', phone: '', email: '', role_ids: [] }); setShowCreate(true); };
 
-  const openEdit = async (r: { id: number; real_name: string; phone: string; email: string }) => {
-    setEditUser({ id: r.id, real_name: r.real_name, phone: r.phone, email: r.email });
-    setForm({ username: '', password: '', real_name: r.real_name, phone: r.phone, email: r.email || '', role_ids: [] });
-    setShowCreate(true);
+  const openEdit = async (id: number) => {
     try {
-      const detail = await getUserDetail(r.id);
-      const roleIds = detail.roles
-        .map(name => roles.find(role => role.name === name)?.id)
-        .filter((id): id is number => id !== undefined);
-      setForm(prev => ({ ...prev, role_ids: roleIds }));
-    } catch { /* 角色预填失败不阻塞编辑 */ }
+      const detail = await getUserDetail(id);
+      if (!Array.isArray(detail.role_ids)) throw new Error(t('user.loadRolesFailed'));
+      setEditUser(detail);
+      setForm({ username: '', password: '', real_name: detail.real_name, phone: detail.phone, email: detail.email || '', role_ids: detail.role_ids });
+      setShowCreate(true);
+    } catch (err) {
+      toast.error(translateError(err, t, t('user.loadRolesFailed')));
+    }
   };
 
   const toggleRole = (roleId: number) => {
@@ -106,8 +103,9 @@ export default function UserListPage() {
       {isEmpty ? (
         <EmptyState
           icon={<Users size={40} />}
-          title={t('user.empty')}
-          description={t('user.emptyDesc')}
+          title={keyword ? t('user.noMatch') : t('user.empty')}
+          description={keyword ? undefined : t('user.emptyDesc')}
+          onClearFilters={keyword ? () => { setKeyword(''); setPage(1); } : undefined}
         />
       ) : (
         <>
@@ -118,7 +116,7 @@ export default function UserListPage() {
               { accessorKey: 'status', meta: { width: '88px' }, header: t('user.colStatus'), cell: ({ row }) => <StatusBadge type="user" status={row.original.status} /> },
               { accessorKey: 'created_at', meta: { width: '120px' }, header: t('user.colCreatedAt'), cell: ({ row }) => formatDate(row.original.created_at, locale) },
               { id: 'actions', meta: { width: '96px' }, header: t('common.actions'), cell: ({ row }) => <div className="flex gap-2">
-                <IconButton label={t('common.edit')} onClick={() => openEdit(row.original)}><Pencil /></IconButton>
+                <IconButton label={t('common.edit')} onClick={() => openEdit(row.original.id)}><Pencil /></IconButton>
                 {row.original.status === 1 ? <IconButton label={t('user.freeze')} danger onClick={() => setConfirmFreeze({ id: row.original.id, username: row.original.username, freeze: true })}><Lock /></IconButton>
                   : <IconButton label={t('user.unfreeze')} onClick={() => setConfirmFreeze({ id: row.original.id, username: row.original.username, freeze: false })}><Unlock /></IconButton>}
               </div> },
@@ -140,6 +138,7 @@ export default function UserListPage() {
           <Field label={t('user.fieldPhone')} required><Input value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} /></Field>
           <Field label={t('user.fieldEmail')}><Input value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} /></Field>
           <Field label={t('user.fieldRoles')}>
+            {rolesError && <InlineError />}
             <div className="flex flex-wrap gap-2">
               {roles.map(role => (
                 <IconButton key={role.id} variant="segmented" size="sm"

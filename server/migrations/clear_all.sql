@@ -19,11 +19,15 @@ DELETE FROM chat_sessions;
 DELETE FROM ticket_records;
 DELETE FROM tickets;
 DELETE FROM knowledge_chunks;
+DELETE FROM agent_draft_receipts;
 DELETE FROM knowledge_articles;
 DELETE FROM knowledge_bases;
 DELETE FROM role_menus;
 DELETE FROM user_roles;
 DELETE FROM menus;
+DELETE FROM auth_login_failures;
+DELETE FROM turbo_gaps;
+DELETE FROM turbo_settings;
 DELETE FROM users;
 DELETE FROM roles;
 

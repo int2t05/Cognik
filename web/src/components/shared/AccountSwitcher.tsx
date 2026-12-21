@@ -7,7 +7,7 @@
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useTranslations } from 'next-intl';
-import { UserPlus, Trash2, LogIn, KeyRound, Loader2 } from 'lucide-react';
+import { UserPlus, Trash2, LogIn, LogOut, KeyRound, Loader2 } from 'lucide-react';
 import { IconButton } from '@/components/ui/icon-button';
 import { Input } from '@/components/ui/input';
 import { Field } from '@/components/ui/form-field';
@@ -32,7 +32,7 @@ interface Props {
 
 export function AccountSwitcher({ className, iconOnly }: Props) {
   const t = useTranslations();
-  const { accounts, switchTo, removeAccount, logout } = useAccountSwitcher();
+  const { accounts, switchTo, removeAccount, addAccount, forgetCurrent, logout } = useAccountSwitcher();
   const router = useRouter();
   const [pwdOpen, setPwdOpen] = useState(false);
   const [oldPwd, setOldPwd] = useState('');
@@ -53,6 +53,8 @@ export function AccountSwitcher({ className, iconOnly }: Props) {
       toast.success(t('account.changeSuccess'));
       setPwdOpen(false);
       resetPwdForm();
+      forgetCurrent();
+      router.replace('/login');
     } catch (err: unknown) {
       toast.error(translateError(err, t, t('account.changeFailed')));
     } finally {
@@ -61,19 +63,30 @@ export function AccountSwitcher({ className, iconOnly }: Props) {
   };
 
   const handleSwitch = async (account: (typeof accounts)[0]) => {
-    const ok = await switchTo(account);
-    if (ok) {
-      router.push('/portal/chat');
-    } else {
-      toast.warning(t('account.accountFrozen', { name: account.realName || account.username }));
-      logout();
-      router.push('/login');
+    try {
+      if (await switchTo(account)) {
+        // 账号切换后重新初始化对话与请求缓存。
+        window.location.replace('/portal/chat');
+      } else {
+        toast.warning(t('account.accountFrozen', { name: account.realName || account.username }));
+      }
+    } catch (err) {
+      toast.error(translateError(err, t, t('account.switchFailed')));
     }
   };
 
   const handleNewLogin = () => {
-    logout();
+    addAccount();
     router.push('/login');
+  };
+
+  const handleLogout = async () => {
+    try {
+      await logout();
+      router.replace('/login');
+    } catch (err) {
+      toast.error(translateError(err, t, t('account.logoutFailed')));
+    }
   };
 
   return (
@@ -134,6 +147,10 @@ export function AccountSwitcher({ className, iconOnly }: Props) {
           <IconButton variant="menu" onClick={handleNewLogin} className="w-full justify-start font-semibold">
             <LogIn size={18} />
             {t('account.otherLogin')}
+          </IconButton>
+          <IconButton variant="menu" onClick={handleLogout} className="w-full justify-start">
+            <LogOut size={18} />
+            {t('account.logout')}
           </IconButton>
         </div>
       </DropdownMenuContent>

@@ -27,7 +27,18 @@ type SyncTool interface {
 	Call(ctx context.Context, args string, emit EventSink) (string, error)
 }
 
-// AsyncTool 异步工具：Dispatch 立即返回 Task，后台 goroutine 执行。
+// ToolReceiptReader 只读取持久化凭证并重建已提交的结果。
+type ToolReceiptReader interface {
+	ReadCommittedResult(ctx context.Context, args string) (result string, found bool, err error)
+}
+
+// RetryableReadTool 声明哪些只读操作可以并行执行，也可在中断后以相同参数重试。
+type RetryableReadTool interface {
+	SyncTool
+	CanRetryRead(args string) bool
+}
+
+// AsyncTool 异步工具：Dispatch 立即返回 Task，由后台任务执行。
 // 事件经 emit 流式推送；完成时 task.markDone 触发 Loop 的 waitForAny 恢复。
 type AsyncTool interface {
 	Tool

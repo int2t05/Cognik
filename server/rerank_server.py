@@ -7,6 +7,7 @@ Cross-encoder 重排序推理服务（常驻子进程，stdin/stdout JSON Lines 
 通信协议（JSON Lines）：
   输入（stdin） → {"query": "...", "passages": [{"id": 0, "text": "..."}, ...]}
   输出（stdout）→ {"order": [2, 0, 1], "scores": [0.92, 0.45, 0.12]}
+  不适用（stdout）→ {"skipped": true}
   错误输出（stdout）→ {"error": "message"}
 
 环境变量：
@@ -16,15 +17,16 @@ Cross-encoder 重排序推理服务（常驻子进程，stdin/stdout JSON Lines 
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
+from collections import OrderedDict
 import os
 import sys
 import signal
 import logging
+import unicodedata
 from typing import Any, Dict, List
-
-import torch
-from sentence_transformers import CrossEncoder
 
 # ── 日志：输出到 stderr（避免污染 stdout JSON Lines 协议） ──
 logging.basicConfig(
@@ -45,22 +47,46 @@ os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 MODEL_NAME = os.environ.get("RERANK_MODEL", _DEFAULT_MODEL)
 DEVICE = os.environ.get("RERANK_DEVICE", "cpu")
 
-logger.info("加载 Cross-Encoder 模型: %s (device=%s)", MODEL_NAME, DEVICE)
+def is_english_minilm(model_name: str) -> bool:
+    """识别英文 MS MARCO MiniLM，包括保留了来源信息的本地模型。"""
+    origin = model_name
+    if os.path.isdir(model_name):
+        try:
+            with open(os.path.join(model_name, "config.json"), encoding="utf-8") as config:
+                origin = json.load(config).get("_name_or_path", "")
+        except (OSError, ValueError, AttributeError):
+            return False
+    return isinstance(origin, str) and origin.lower().startswith("cross-encoder/ms-marco-minilm-")
 
-# FP16 以减少内存占用（~560MB vs ~1.1GB FP32）
-model = CrossEncoder(
-    MODEL_NAME,
-    device=DEVICE,
-    default_activation_function=torch.nn.Sigmoid(),
-)
-if DEVICE == "cpu":
-    try:
-        model.model.half()  # 原地转换，不重新赋值
-        logger.info("模型已转为 FP16")
-    except Exception:
-        logger.info("模型 FP16 转换失败，保持默认精度")
 
-logger.info("模型加载完成，等待输入...")
+ENGLISH_MINILM = is_english_minilm(MODEL_NAME)
+model = None
+
+
+def get_model():
+    """首次需要评分时再加载，语种不适用的请求直接返回。"""
+    global model
+    if model is None:
+        import torch
+        from sentence_transformers import CrossEncoder
+
+        logger.info("加载 Cross-Encoder 模型: %s (device=%s)", MODEL_NAME, DEVICE)
+        loaded = CrossEncoder(
+            MODEL_NAME,
+            device=DEVICE,
+            default_activation_function=torch.nn.Sigmoid(),
+        )
+        if DEVICE == "cpu":
+            try:
+                loaded.model.half()
+            except Exception:
+                logger.info("模型 FP16 转换失败，保持默认精度")
+        model = loaded
+    return model
+
+
+def contains_han(text: str) -> bool:
+    return any(unicodedata.name(char, "").startswith("CJK") for char in text if ord(char) >= 0x3400)
 
 
 def write_result(data: Dict[str, Any]) -> None:
@@ -109,24 +135,17 @@ def handle_request(line: str) -> None:
         write_result({"req_id": req_id, "order": [], "scores": [], "error": "passages 无有效文本"})
         return
 
-    logger.info("rerank 推理: query=%r, pairs=%d", query[:80], len(pairs))
-
-    # Cross-encoder 批量打分
-    try:
-        scores = model.predict(pairs, show_progress_bar=False)
-    except Exception as e:
-        logger.error("模型推理失败: %s (query=%r, pairs=%d, first_pair_types=(%s, %s))",
-                     e, query[:60], len(pairs),
-                     type(pairs[0][0]).__name__ if pairs else "N/A",
-                     type(pairs[0][1]).__name__ if pairs else "N/A")
-        write_result({"req_id": req_id, "error": f"模型推理失败: {e}"})
+    # 英文模型的分数不能作为中文证据的充分性依据，整批沿用召回顺序。
+    if ENGLISH_MINILM and (contains_han(query) or any(contains_han(text) for _, text in pairs)):
+        write_result({"req_id": req_id, "skipped": True})
         return
 
-    # 确保 scores 是一维列表
-    if hasattr(scores, "tolist"):
-        scores = scores.tolist()
-    elif not isinstance(scores, list):
-        scores = [float(scores)]
+    try:
+        scores = score_pairs(pairs)
+    except Exception as e:
+        logger.error("模型推理失败: %s (pairs=%d)", e, len(pairs))
+        write_result({"req_id": req_id, "error": f"模型推理失败: {e}"})
+        return
 
     # 按分数降序排列
     indexed = list(zip(ids, scores))
@@ -136,6 +155,39 @@ def handle_request(line: str) -> None:
     sorted_scores = [s for _, s in indexed]
 
     write_result({"req_id": req_id, "order": order, "scores": sorted_scores})
+
+
+# 单进程串行推理，缓存随模型进程退出而清空，不保留问题和段落原文。
+_SCORE_LIMIT = 4096
+_scores: OrderedDict[bytes, float] = OrderedDict()
+
+
+def score_pairs(pairs: list[tuple[str, str]]) -> list[float]:
+    keys = []
+    found = {}
+    missing = {}
+    for pair in pairs:
+        query, text = pair
+        key = hashlib.sha256(query.encode()).digest() + hashlib.sha256(text.encode()).digest()
+        keys.append(key)
+        if key in _scores:
+            _scores.move_to_end(key)
+            found[key] = _scores[key]
+        else:
+            missing[key] = pair
+
+    if missing:
+        raw = get_model().predict(list(missing.values()), show_progress_bar=False)
+        values = raw.tolist() if hasattr(raw, "tolist") else raw
+        scores = [float(v) for v in values] if isinstance(values, list) else [float(values)]
+        if len(scores) != len(missing) or not all(map(math.isfinite, scores)):
+            raise ValueError("重排分数无效")
+        for key, score in zip(missing, scores):
+            found[key] = _scores[key] = score
+            if len(_scores) > _SCORE_LIMIT:
+                _scores.popitem(last=False)
+
+    return [found[key] for key in keys]
 
 
 def main() -> None:

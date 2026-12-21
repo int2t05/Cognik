@@ -15,12 +15,11 @@ import (
 	"testing"
 
 	"cognik/internal/domain/knowledge"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/parser"
 	"cognik/internal/rag"
 	"cognik/internal/shared/dto/request"
 	"cognik/internal/shared/model"
+	"cognik/test/shared/dbutil"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -32,29 +31,15 @@ import (
 
 var knowledgeHandlerDB *gorm.DB
 
-func init() {
-	cfg := config.DatabaseConfig{
-		Host:     "localhost",
-		Port:     5432,
-		User:     "cognik",
-		Password: "cognik_dev",
-		DBName:   "cognik_test",
-		SSLMode:  "disable",
-	}
-	db, err := database.Init(cfg)
-	if err != nil {
-		panic(err)
-	}
-	knowledgeHandlerDB = db
-}
-
 func setupKnowledgeHandler(t *testing.T) *knowledge.KnowledgeHandler {
 	t.Helper()
+	knowledgeHandlerDB = dbutil.Open(t)
+	cleanupKnowledgeHandlerTables(t)
 	repo := knowledge.NewKnowledgeRepo(knowledgeHandlerDB)
 	// 使用真实 Parser（纯 Go）和 Chunker（纯 Go），无需外部依赖
 	docParser := parser.NewParser()
 	chunker := rag.NewChunker(1000, 200)
-	svc := knowledge.NewKnowledgeService(repo, knowledge.WithChunker(chunker), knowledge.WithDocParser(docParser))
+	svc := knowledge.NewKnowledgeService(repo, knowledge.WithChunker(chunker), knowledge.WithDocParser(docParser), knowledge.WithMaxUploadSize(1<<20))
 	return knowledge.NewKnowledgeHandler(svc)
 }
 
@@ -75,7 +60,6 @@ func cleanupKnowledgeHandlerTables(t *testing.T) {
 // =============================================================================
 
 func TestKnowledgeHandler_CreateKB(t *testing.T) {
-	cleanupKnowledgeHandlerTables(t)
 	h := setupKnowledgeHandler(t)
 	r := setupGin()
 
@@ -103,7 +87,6 @@ func TestKnowledgeHandler_CreateKB(t *testing.T) {
 }
 
 func TestKnowledgeHandler_ListKBs(t *testing.T) {
-	cleanupKnowledgeHandlerTables(t)
 	h := setupKnowledgeHandler(t)
 	r := setupGin()
 
@@ -124,7 +107,6 @@ func TestKnowledgeHandler_ListKBs(t *testing.T) {
 
 // TestKnowledgeHandler_ListKBsForPortal 验证门户端知识库列表。
 func TestKnowledgeHandler_ListKBsForPortal(t *testing.T) {
-	cleanupKnowledgeHandlerTables(t)
 	h := setupKnowledgeHandler(t)
 	r := setupGin()
 
@@ -142,7 +124,6 @@ func TestKnowledgeHandler_ListKBsForPortal(t *testing.T) {
 }
 
 func TestKnowledgeHandler_UpdateKB(t *testing.T) {
-	cleanupKnowledgeHandlerTables(t)
 	h := setupKnowledgeHandler(t)
 	r := setupGin()
 
@@ -167,7 +148,6 @@ func TestKnowledgeHandler_UpdateKB(t *testing.T) {
 // =============================================================================
 
 func TestKnowledgeHandler_CreateArticle(t *testing.T) {
-	cleanupKnowledgeHandlerTables(t)
 	h := setupKnowledgeHandler(t)
 	r := setupGin()
 
@@ -192,7 +172,6 @@ func TestKnowledgeHandler_CreateArticle(t *testing.T) {
 }
 
 func TestKnowledgeHandler_SubmitReview(t *testing.T) {
-	cleanupKnowledgeHandlerTables(t)
 	h := setupKnowledgeHandler(t)
 	r := setupGin()
 
@@ -219,7 +198,6 @@ func TestKnowledgeHandler_SubmitReview(t *testing.T) {
 }
 
 func TestKnowledgeHandler_Review(t *testing.T) {
-	cleanupKnowledgeHandlerTables(t)
 	h := setupKnowledgeHandler(t)
 	r := setupGin()
 
@@ -241,9 +219,8 @@ func TestKnowledgeHandler_Review(t *testing.T) {
 	}
 }
 
-// TestKnowledgeHandler_Enable 验证停用文章重新启用。
-func TestKnowledgeHandler_Enable(t *testing.T) {
-	cleanupKnowledgeHandlerTables(t)
+// TestKnowledgeHandler_EnableWithoutRAG 验证索引依赖不可用时保留停用状态。
+func TestKnowledgeHandler_EnableWithoutRAG(t *testing.T) {
 	h := setupKnowledgeHandler(t)
 	r := setupGin()
 
@@ -260,18 +237,16 @@ func TestKnowledgeHandler_Enable(t *testing.T) {
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
-	if w.Code == 503 {
-		t.Skipf("RAG 依赖未注入，跳过 Enable 测试: %s", w.Body.String())
-		return
-	}
-	if w.Code != 200 {
-		t.Errorf("期望 200, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("期望 503, got %d: %s", w.Code, w.Body.String())
 	}
 
 	var updated model.KnowledgeArticle
-	knowledgeHandlerDB.First(&updated, article.ID)
-	if updated.Status != int16(model.ArticleStatusApproved) {
-		t.Errorf("启用后期望 status=4(已发布), got %d", updated.Status)
+	if err := knowledgeHandlerDB.First(&updated, article.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status != model.ArticleStatusDisabled {
+		t.Errorf("启用失败后应保留停用状态，got %d", updated.Status)
 	}
 }
 
@@ -281,9 +256,8 @@ func TestKnowledgeHandler_Enable(t *testing.T) {
 
 // TestKnowledgeHandler_UploadDocuments 验证文档上传接口（真实 DB，降级模式）。
 //
-// 降级模式（无 StorageClient）：HTTP 同步解析 → 创建 article → 入队 processor。
+// 降级模式（无 StorageClient）：HTTP 同步解析并保存草稿。
 func TestKnowledgeHandler_UploadDocuments(t *testing.T) {
-	cleanupKnowledgeHandlerTables(t)
 	h := setupKnowledgeHandler(t)
 	r := setupGin()
 	r.Use(func(c *gin.Context) { c.Set("userID", int64(1)); c.Next() })
@@ -313,8 +287,8 @@ func TestKnowledgeHandler_UploadDocuments(t *testing.T) {
 	if err := knowledgeHandlerDB.Where("kb_id = ?", kb.ID).First(&article).Error; err != nil {
 		t.Fatalf("文章应已创建: %v", err)
 	}
-	if article.Title != "test.txt" {
-		t.Errorf("期望标题 'test.txt', got '%s'", article.Title)
+	if article.Title != "test" {
+		t.Errorf("期望标题 'test', got '%s'", article.Title)
 	}
 	if article.Content == "" {
 		t.Error("降级模式下 Content 不应为空（同步解析）")
@@ -323,7 +297,6 @@ func TestKnowledgeHandler_UploadDocuments(t *testing.T) {
 
 // TestKnowledgeHandler_GetDocumentStatus 验证文档处理状态查询接口（真实 DB）。
 func TestKnowledgeHandler_GetDocumentStatus(t *testing.T) {
-	cleanupKnowledgeHandlerTables(t)
 	h := setupKnowledgeHandler(t)
 	r := setupGin()
 
@@ -369,7 +342,6 @@ func TestKnowledgeHandler_GetDocumentStatus(t *testing.T) {
 // 无 API 时 Processor 为 nil，RetryDocument 返回"文档处理器未初始化"错误——
 // 属于预期的优雅降级。完整重试流程在 rag/processor_test.go 中测试。
 func TestKnowledgeHandler_RetryDocument(t *testing.T) {
-	cleanupKnowledgeHandlerTables(t)
 	h := setupKnowledgeHandler(t)
 	r := setupGin()
 

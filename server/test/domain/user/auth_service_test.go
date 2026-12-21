@@ -15,10 +15,10 @@ import (
 	"cognik/internal/domain/user/account"
 	"cognik/internal/domain/user/auth"
 	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/shared/model"
 	"cognik/internal/shared/pkg/errcode"
 	"cognik/internal/shared/pkg/hash"
+	"cognik/test/shared/dbutil"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -39,41 +39,9 @@ func testJWTConfig() config.JWTConfig {
 // setupAuthTestDB 初始化测试数据库并确保 users 表存在。
 func setupAuthTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-
-	dbCfg := config.DatabaseConfig{
-		Host:     "localhost",
-		Port:     5432,
-		User:     "cognik",
-		Password: "cognik_dev",
-		DBName:   "cognik_test",
-		SSLMode:  "disable",
-	}
-
-	db, err := database.Init(dbCfg)
-	if err != nil {
-		t.Fatalf("初始化数据库失败: %v", err)
-	}
-
-	if err := database.AutoMigrate(db, 1536); err != nil {
-		t.Fatalf("AutoMigrate 失败: %v", err)
-	}
+	db := dbutil.Open(t)
 
 	// 确保 users 表存在
-	err = db.Exec(`CREATE TABLE IF NOT EXISTS users (
-		id BIGSERIAL PRIMARY KEY,
-		username VARCHAR(64) NOT NULL UNIQUE,
-		password_hash VARCHAR(255) NOT NULL,
-		real_name VARCHAR(64) NOT NULL,
-		phone VARCHAR(11) NOT NULL,
-		email VARCHAR(128),
-		status SMALLINT NOT NULL DEFAULT 1,
-		first_login BOOLEAN NOT NULL DEFAULT TRUE,
-		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-	)`).Error
-	if err != nil {
-		t.Fatalf("创建 users 表失败: %v", err)
-	}
 
 	return db
 }
@@ -105,6 +73,7 @@ func TestAuthService_Login_Success(t *testing.T) {
 	db := setupAuthTestDB(t)
 	repo := account.NewUserRepo(db)
 	svc := auth.NewAuthService(repo, nil, db, testJWTConfig())
+	t.Cleanup(svc.Shutdown)
 
 	seedTestUser(t, db, "test_auth_login", "Test@1234", "13800001001", 1)
 
@@ -122,6 +91,7 @@ func TestAuthService_Login_WrongPassword(t *testing.T) {
 	db := setupAuthTestDB(t)
 	repo := account.NewUserRepo(db)
 	svc := auth.NewAuthService(repo, nil, db, testJWTConfig())
+	t.Cleanup(svc.Shutdown)
 
 	seedTestUser(t, db, "test_auth_wrong", "Test@1234", "13800001002", 1)
 
@@ -136,6 +106,7 @@ func TestAuthService_Login_FrozenAccount(t *testing.T) {
 	db := setupAuthTestDB(t)
 	repo := account.NewUserRepo(db)
 	svc := auth.NewAuthService(repo, nil, db, testJWTConfig())
+	t.Cleanup(svc.Shutdown)
 
 	seedTestUser(t, db, "test_auth_frozen", "Test@1234", "13800001003", 2) // status=2 冻结
 
@@ -150,6 +121,7 @@ func TestAuthService_Login_UserNotFound(t *testing.T) {
 	db := setupAuthTestDB(t)
 	repo := account.NewUserRepo(db)
 	svc := auth.NewAuthService(repo, nil, db, testJWTConfig())
+	t.Cleanup(svc.Shutdown)
 
 	resp, err := svc.Login(bgCtx, "nonexistent_xyz", "Test@1234")
 	assert.Error(t, err)
@@ -162,6 +134,7 @@ func TestAuthService_RefreshToken_Success(t *testing.T) {
 	db := setupAuthTestDB(t)
 	repo := account.NewUserRepo(db)
 	svc := auth.NewAuthService(repo, nil, db, testJWTConfig())
+	t.Cleanup(svc.Shutdown)
 
 	seedTestUser(t, db, "test_auth_refresh", "Test@1234", "13800001004", 1)
 
@@ -182,6 +155,7 @@ func TestAuthService_RefreshToken_InvalidToken(t *testing.T) {
 	db := setupAuthTestDB(t)
 	repo := account.NewUserRepo(db)
 	svc := auth.NewAuthService(repo, nil, db, testJWTConfig())
+	t.Cleanup(svc.Shutdown)
 
 	resp, err := svc.RefreshToken(bgCtx, "invalid_token_xyz")
 	assert.Error(t, err)
@@ -194,6 +168,7 @@ func TestAuthService_ChangePassword_Success(t *testing.T) {
 	db := setupAuthTestDB(t)
 	repo := account.NewUserRepo(db)
 	svc := auth.NewAuthService(repo, nil, db, testJWTConfig())
+	t.Cleanup(svc.Shutdown)
 
 	user := seedTestUser(t, db, "test_auth_chpwd", "Test@1234", "13800001005", 1)
 
@@ -211,6 +186,7 @@ func TestAuthService_ChangePassword_WrongOldPassword(t *testing.T) {
 	db := setupAuthTestDB(t)
 	repo := account.NewUserRepo(db)
 	svc := auth.NewAuthService(repo, nil, db, testJWTConfig())
+	t.Cleanup(svc.Shutdown)
 
 	user := seedTestUser(t, db, "test_auth_chpwd_old", "Test@1234", "13800001006", 1)
 
@@ -224,6 +200,7 @@ func TestAuthService_ChangePassword_WeakNewPassword(t *testing.T) {
 	db := setupAuthTestDB(t)
 	repo := account.NewUserRepo(db)
 	svc := auth.NewAuthService(repo, nil, db, testJWTConfig())
+	t.Cleanup(svc.Shutdown)
 
 	user := seedTestUser(t, db, "test_auth_chpwd_weak", "Test@1234", "13800001007", 1)
 

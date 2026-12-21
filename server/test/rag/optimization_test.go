@@ -2,9 +2,12 @@
 package rag_test
 
 import (
+	"strings"
 	"testing"
 
 	"cognik/internal/rag"
+
+	"github.com/stretchr/testify/require"
 )
 
 // --- Sandwich Reorder ---
@@ -60,19 +63,15 @@ func TestPackContext_NoBudget(t *testing.T) {
 }
 
 func TestPackContext_Truncate(t *testing.T) {
-	// 每条 chunk ~1 token（6 ASCII char → 6/4 ≈ 1 token）
+	// 一个估算 token 可以保留首条结果的前四个 ASCII 字符。
 	results := []rag.RetrievalResult{
 		{Content: "chunk1", Score: 0.9},
 		{Content: "chunk2", Score: 0.8},
 		{Content: "chunk3", Score: 0.7},
 	}
-	packed := rag.PackContext(results, 1) // budget=1，约放 1 条
-	if len(packed) > 2 {
-		t.Errorf("budget=1 应截断到 ≤2 条，得到 %d", len(packed))
-	}
-	if len(packed) == 0 {
-		t.Error("至少应返回 1 条")
-	}
+	packed := rag.PackContext(results, 1)
+	require.Len(t, packed, 1)
+	require.Equal(t, "chun", packed[0].Content)
 }
 
 func TestPackContext_Empty(t *testing.T) {
@@ -80,4 +79,24 @@ func TestPackContext_Empty(t *testing.T) {
 	if packed != nil {
 		t.Errorf("空输入应返回 nil，得到 %d 条", len(packed))
 	}
+}
+
+func TestPackContext_BudgetIncludesFirstCandidateAndTruncationMark(t *testing.T) {
+	original := strings.Repeat("中", 1200)
+	one := rag.PackContext([]rag.RetrievalResult{{ChunkID: 1, Content: original, FullBody: true}}, 200)
+	require.Len(t, one, 1)
+	require.Equal(t, strings.Repeat("中", 199)+"...", one[0].Content)
+	require.EqualValues(t, 1, one[0].ChunkID)
+	require.False(t, one[0].FullBody)
+}
+
+func TestPackContext_PreservesASCIIWithinRemainingTokenBudget(t *testing.T) {
+	results := []rag.RetrievalResult{
+		{ChunkID: 1, Content: strings.Repeat("中", 100)},
+		{ChunkID: 2, Content: strings.Repeat("a", 1000)},
+	}
+	packed := rag.PackContext(results, 250)
+	require.Len(t, packed, 2)
+	require.Equal(t, results[0], packed[0])
+	require.Equal(t, strings.Repeat("a", 596)+"...", packed[1].Content)
 }

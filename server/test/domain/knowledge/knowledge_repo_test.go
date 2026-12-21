@@ -12,9 +12,8 @@ import (
 	"time"
 
 	"cognik/internal/domain/knowledge"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/shared/model"
+	"cognik/test/shared/dbutil"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -25,73 +24,7 @@ import (
 // setupKnowledgeTestDB 初始化测试数据库连接并确保知识库相关表存在。
 func setupKnowledgeTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-
-	dbCfg := config.DatabaseConfig{
-		Host:     "localhost",
-		Port:     5432,
-		User:     "cognik",
-		Password: "cognik_dev",
-		DBName:   "cognik_test",
-		SSLMode:  "disable",
-	}
-
-	db, err := database.Init(dbCfg)
-	if err != nil {
-		t.Fatalf("初始化数据库失败: %v", err)
-	}
-
-	if err := database.AutoMigrate(db, 1536); err != nil {
-		t.Fatalf("AutoMigrate 失败: %v", err)
-	}
-
-	db.Exec(`CREATE TABLE IF NOT EXISTS knowledge_bases (
-		id BIGSERIAL PRIMARY KEY,
-		name VARCHAR(128) NOT NULL,
-		description TEXT,
-		rag_workspace_slug VARCHAR(128) UNIQUE,
-		embedding_model VARCHAR(128) NOT NULL DEFAULT '',
-		vector_dimension INTEGER NOT NULL DEFAULT 0,
-		created_by BIGINT NOT NULL DEFAULT 0,
-		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-	)`)
-
-	// 重建表以确保使用最新 schema
-	db.Exec(`DROP TABLE IF EXISTS knowledge_articles CASCADE`)
-	db.Exec(`CREATE TABLE knowledge_articles (
-		id BIGSERIAL PRIMARY KEY,
-		kb_id BIGINT NOT NULL,
-		title VARCHAR(255) NOT NULL,
-		content TEXT NOT NULL,
-		category VARCHAR(64),
-		tags JSONB,
-		status SMALLINT NOT NULL DEFAULT 1,
-		source_type SMALLINT NOT NULL DEFAULT 1,
-		word_count INTEGER NOT NULL DEFAULT 0,
-		chunk_count INTEGER NOT NULL DEFAULT 0,
-		file_type VARCHAR(16) DEFAULT '',
-		minio_path VARCHAR(512) DEFAULT '',
-		process_status VARCHAR(16) NOT NULL DEFAULT 'completed',
-		process_error TEXT DEFAULT '',
-		created_by BIGINT NOT NULL DEFAULT 0,
-		reviewed_by BIGINT,
-		published_by BIGINT,
-		review_comment TEXT DEFAULT '',
-		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-	)`)
-
-	db.Exec(`CREATE TABLE IF NOT EXISTS knowledge_chunks (
-		id BIGSERIAL PRIMARY KEY,
-		article_id BIGINT NOT NULL,
-		content TEXT NOT NULL,
-		embedding_model VARCHAR(128) NOT NULL DEFAULT '',
-		vector_dimension INTEGER NOT NULL DEFAULT 0,
-		sync_status VARCHAR(16) NOT NULL DEFAULT 'pending',
-		sync_error TEXT,
-		synced_at TIMESTAMPTZ,
-		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-	)`)
+	db := dbutil.Open(t)
 
 	return db
 }
@@ -281,6 +214,59 @@ func TestKnowledgeRepo_CreateArticle(t *testing.T) {
 	assert.Equal(t, "文章测试库", got.KnowledgeBase.Name)
 }
 
+func TestKnowledgeRepo_StaleIndexJobCannotWrite(t *testing.T) {
+	db := setupKnowledgeTestDB(t)
+	cleanKnowledgeTables(t, db)
+	repo := knowledge.NewKnowledgeRepo(db)
+	ctx := t.Context()
+	kb := model.KnowledgeBase{Name: "索引测试库", RAGWorkspaceSlug: "index-job-test"}
+	require.NoError(t, db.Create(&kb).Error)
+	article := model.KnowledgeArticle{KBID: kb.ID, Title: "文章", CreatedBy: 1, Status: model.ArticleStatusPublished, ProcessStatus: "embedding"}
+	require.NoError(t, repo.CreateArticle(ctx, &article))
+	oldJob, err := repo.FindArticleByID(ctx, article.ID)
+	require.NoError(t, err)
+
+	claimed, err := repo.ClaimArticleProcessing(ctx, oldJob)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, claimed)
+	claimed, err = repo.ClaimArticleProcessing(ctx, oldJob)
+	require.NoError(t, err)
+	require.Zero(t, claimed)
+	claimedJob, err := repo.FindArticleByID(ctx, article.ID)
+	require.NoError(t, err)
+	require.NoError(t, repo.UpdateArticleDisable(ctx, claimedJob, nil))
+	disabled, err := repo.FindArticleByID(ctx, article.ID)
+	require.NoError(t, err)
+	rows, err := repo.BeginArticlePublish(ctx, disabled, 1, "knowledge/draft.md", func(*gorm.DB) error { return nil }, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, rows)
+	newJob, err := repo.FindArticleByID(ctx, article.ID)
+	require.NoError(t, err)
+
+	for _, stale := range []*model.KnowledgeArticle{oldJob, claimedJob} {
+		applied, err := repo.UpdateProcessing(ctx, stale, map[string]any{"process_status": "failed", "process_error": "旧任务失败"})
+		require.NoError(t, err)
+		require.False(t, applied)
+		applied, err = repo.WithIndexJob(ctx, stale, []string{"processing", "embedding"}, func(*gorm.DB, *model.KnowledgeArticle) error {
+			t.Fatal("旧任务进入索引提交事务")
+			return nil
+		})
+		require.NoError(t, err)
+		require.False(t, applied)
+	}
+	applied, err := repo.WithIndexJob(ctx, newJob, []string{"processing"}, func(tx *gorm.DB, current *model.KnowledgeArticle) error {
+		return knowledge.NewKnowledgeRepo(tx).CompleteArticleProcessing(ctx, current.ID, 12, 3)
+	})
+	require.NoError(t, err)
+	require.True(t, applied)
+	current, err := repo.FindArticleByID(ctx, article.ID)
+	require.NoError(t, err)
+	require.Equal(t, "completed", current.ProcessStatus)
+	require.Empty(t, current.ProcessError)
+	require.Equal(t, 12, current.WordCount)
+	require.Equal(t, 3, current.ChunkCount)
+}
+
 // TestKnowledgeRepo_FindArticleByID_NotFound 查询不存在的文章
 func TestKnowledgeRepo_FindArticleByID_NotFound(t *testing.T) {
 	db := setupKnowledgeTestDB(t)
@@ -320,9 +306,8 @@ func TestKnowledgeRepo_UpdateArticle(t *testing.T) {
 
 	article.Title = "新问题"
 	article.Content = "新答案"
-	article.UpdatedAt = time.Now()
 
-	err := repo.UpdateArticle(context.Background(), article)
+	err := repo.UpdateArticle(context.Background(), article, model.ArticleStatusDraft, nil)
 	require.NoError(t, err)
 
 	got, err := repo.FindArticleByID(context.Background(), article.ID)
@@ -481,8 +466,8 @@ func TestKnowledgeRepo_ListArticles_PreloadKnowledgeBase(t *testing.T) {
 	}
 }
 
-// TestKnowledgeRepo_UpdateArticleStatus 更新文章状态
-func TestKnowledgeRepo_UpdateArticleStatus(t *testing.T) {
+// TestKnowledgeRepo_SubmitArticleReview 更新文章状态
+func TestKnowledgeRepo_SubmitArticleReview(t *testing.T) {
 	db := setupKnowledgeTestDB(t)
 	cleanKnowledgeTables(t, db)
 	repo := knowledge.NewKnowledgeRepo(db)
@@ -508,12 +493,14 @@ func TestKnowledgeRepo_UpdateArticleStatus(t *testing.T) {
 	require.NoError(t, db.Create(article).Error)
 
 	// 草稿 → 待审核
-	err := repo.UpdateArticleStatus(context.Background(), article.ID, 2)
+	err := repo.SubmitArticleReview(context.Background(), article)
 	require.NoError(t, err)
 
 	got, err := repo.FindArticleByID(context.Background(), article.ID)
 	require.NoError(t, err)
 	assert.Equal(t, int16(2), got.Status)
+	article.Content = "迟到草稿"
+	require.Error(t, repo.UpdateArticle(context.Background(), article, model.ArticleStatusDraft, nil))
 }
 
 // =============================================================================

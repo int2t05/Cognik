@@ -12,10 +12,18 @@ package integration_test
 import (
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"cognik/internal/domain/user/account"
+	"cognik/internal/domain/user/auth"
+	"cognik/internal/domain/user/role"
+	"cognik/internal/infra/database"
+	"cognik/internal/infra/middleware"
 	"cognik/internal/shared/pkg/hash"
+	"cognik/internal/shared/pkg/response"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -119,7 +127,7 @@ func TestAPI_Auth_RefreshSuccess(t *testing.T) {
 		map[string]string{"refresh_token": refresh}, ""))
 	data2 := body2["data"].(map[string]interface{})
 	assert.NotEmpty(t, data2["access_token"], "刷新后应有新 access_token")
-	assert.NotEmpty(t, data2["refresh_token"], "刷新后应有新 refresh_token")
+	assert.Equal(t, refresh, data2["refresh_token"], "刷新后保留原会话有效期")
 }
 
 func TestAPI_Auth_RefreshWithAccessToken(t *testing.T) {
@@ -253,15 +261,22 @@ func TestAPI_Auth_LogoutMissingToken(t *testing.T) {
 func TestAPI_Auth_LoginRateLimit(t *testing.T) {
 	ts := startAPITestServer(t)
 	defer ts.close()
-
-	for i := 0; i < 7; i++ {
-		resp := ts.do(t, http.MethodPost, "/api/v1/auth/login",
-			map[string]string{"username": "apitest_admin", "password": "WrongPass@1"}, "")
-		body := parseBody(t, resp)
-		code := body["code"].(float64)
-		assert.NotEqual(t, float64(0), code, "第 %d 次登录应失败", i+1)
-		assert.NotEqual(t, float64(99999), code, "第 %d 次登录不应服务器错误", i+1)
+	peer := startAuthPeer(t)
+	login := func(node *apiTestServer, password string) *http.Response {
+		return node.do(t, http.MethodPost, "/api/v1/auth/login",
+			map[string]string{"username": "apitest_admin", "password": password}, "")
 	}
+	require.Equal(t, "用户名或密码错误", parseBody(t, login(ts, "WrongPass@1"))["message"])
+	assertOK(t, login(peer, "Admin@123"))
+	nodes := []*apiTestServer{ts, peer}
+	for i := range 5 {
+		require.Equal(t, "用户名或密码错误", parseBody(t, login(nodes[i%2], "WrongPass@1"))["message"])
+	}
+	for _, node := range nodes {
+		require.Equal(t, "登录失败次数过多，请3分钟后再试", parseBody(t, login(node, "Admin@123"))["message"])
+	}
+	require.NoError(t, ts.DB.Exec("UPDATE auth_login_failures SET expires_at = statement_timestamp()").Error)
+	assertOK(t, login(peer, "Admin@123"))
 }
 
 // ── Refresh Frozen User ────────────────────────────────────
@@ -314,4 +329,70 @@ func TestAPI_Auth_LogoutIdempotent(t *testing.T) {
 	// 第二次登出同样成功（幂等）
 	assertCode(t, ts.do(t, http.MethodPost, "/api/v1/auth/me/logout",
 		map[string]string{"refresh_token": refresh}, token), 0)
+}
+
+// TestAPI_Auth_SessionRevokedAcrossServers 验证共享数据库的实例能同步识别会话撤销。
+func TestAPI_Auth_SessionRevokedAcrossServers(t *testing.T) {
+	ts := startAPITestServer(t)
+	defer ts.close()
+
+	peer := startAuthPeer(t)
+
+	const protected = "/api/v1/portal/messages/unread-count"
+	const refreshPath = "/api/v1/auth/refresh"
+	login := func(password string) (string, string) {
+		body := assertOK(t, ts.do(t, http.MethodPost, "/api/v1/auth/login",
+			map[string]string{"username": "apitest_admin", "password": password}, ""))
+		data := body["data"].(map[string]interface{})
+		return data["access_token"].(string), data["refresh_token"].(string)
+	}
+	refreshBody := func(token string) map[string]string {
+		return map[string]string{"refresh_token": token}
+	}
+	access, refresh := login("Admin@123")
+	otherAccess, otherRefresh := login("Admin@123")
+	refreshed := assertOK(t, peer.do(t, http.MethodPost, refreshPath, refreshBody(refresh), ""))
+	refreshedAccess := refreshed["data"].(map[string]interface{})["access_token"].(string)
+	assertOK(t, peer.do(t, http.MethodGet, protected, nil, refreshedAccess))
+
+	assertOK(t, ts.do(t, http.MethodPost, "/api/v1/auth/me/logout", refreshBody(refresh), ""))
+	assertUnauthorized(t, peer.do(t, http.MethodGet, protected, nil, access))
+	assertUnauthorized(t, peer.do(t, http.MethodGet, protected, nil, refreshedAccess))
+	assertUnauthorized(t, peer.do(t, http.MethodPost, refreshPath, refreshBody(refresh), ""))
+	assertOK(t, peer.do(t, http.MethodGet, protected, nil, otherAccess))
+
+	thirdAccess, thirdRefresh := login("Admin@123")
+	assertOK(t, ts.do(t, http.MethodPost, "/api/v1/auth/me/change-password",
+		map[string]string{"old_password": "Admin@123", "new_password": "NewPass@456"}, otherAccess))
+	for _, token := range []string{otherAccess, thirdAccess} {
+		assertUnauthorized(t, peer.do(t, http.MethodGet, protected, nil, token))
+	}
+	for _, token := range []string{otherRefresh, thirdRefresh} {
+		assertUnauthorized(t, peer.do(t, http.MethodPost, refreshPath, refreshBody(token), ""))
+	}
+	newAccess, _ := login("NewPass@456")
+	assertOK(t, peer.do(t, http.MethodGet, protected, nil, newAccess))
+}
+
+// startAuthPeer 为认证回归创建连接同一 PostgreSQL 的独立 HTTP 实例。
+func startAuthPeer(t *testing.T) *apiTestServer {
+	t.Helper()
+	db, err := database.Init(apiDatabaseConfig())
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { sqlDB.Close() })
+	users, cfg := account.NewUserRepo(db), apiJWTConfig()
+	svc := auth.NewAuthService(users, role.NewMenuRepo(db), db, cfg)
+	t.Cleanup(svc.Shutdown)
+	handler := auth.NewAuthHandler(svc)
+	r := gin.New()
+	r.POST("/api/v1/auth/login", handler.Login)
+	r.POST("/api/v1/auth/refresh", handler.Refresh)
+	r.GET("/api/v1/portal/messages/unread-count", middleware.JWTAuth(users, cfg.Secret), func(c *gin.Context) {
+		response.Success(c, nil)
+	})
+	node := httptest.NewServer(r)
+	t.Cleanup(node.Close)
+	return &apiTestServer{Server: node, BaseURL: node.URL}
 }

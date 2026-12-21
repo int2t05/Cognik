@@ -38,10 +38,15 @@ func NewChunker(chunkSize, chunkOverlap int) *Chunker {
 // Split 将文本分块。先按 Markdown 标题边界切分（保留结构），超长 section 走递归字符分割。
 // 分隔符优先级：\n\n → \n → 句号 → … → 空串（rune 滑动窗口）。
 func (c *Chunker) Split(text string) []string {
-	if len(text) == 0 {
-		return nil
+	// 能整篇容纳的 Markdown 文章保留原文，检索时才能逐字核验标题和正文。
+	if len(text) <= c.ChunkSize*utf8.UTFMax && strings.HasPrefix(text, "# ") &&
+		strings.Contains(text, "\n\n") && utf8.RuneCountInString(text) <= c.ChunkSize {
+		return []string{text}
 	}
 	text = normalizeText(text)
+	if text == "" {
+		return nil
+	}
 	if utf8.RuneCountInString(text) <= c.ChunkSize {
 		return []string{text}
 	}
@@ -231,27 +236,35 @@ func splitByMarkdownHeadings(text string) []markdownSection {
 	var sections []markdownSection
 	var headings []string
 	var content []string
+	var fence markdownFence
 
 	flush := func() {
-		if len(content) == 0 && len(sections) > 0 {
+		if len(content) == 0 {
+			return
+		}
+		body := strings.TrimSpace(strings.Join(content, "\n"))
+		content = nil
+		if body == "" && len(headings) == 0 {
 			return
 		}
 		sections = append(sections, markdownSection{
 			headings: append([]string{}, headings...),
-			content:  strings.TrimSpace(strings.Join(content, "\n")),
+			content:  body,
 		})
-		content = nil
 	}
 
 	for _, line := range lines {
+		if fence.contains(line) {
+			content = append(content, line)
+			continue
+		}
 		trimmed := strings.TrimSpace(line)
-		if isMarkdownHeading(trimmed) {
+		if level := headingLevel(trimmed); level > 0 {
 			flush()
-			level := headingLevel(trimmed)
 			title := strings.TrimSpace(trimmed[level:])
-			// 标题路径截断到当前层级（# 是 level 1，## 是 level 2）
-			if level <= len(headings) {
-				headings = headings[:level-1]
+			// 标题级别可跳跃，按实际层级丢弃已结束的兄弟章节。
+			for len(headings) > 0 && headingLevel(headings[len(headings)-1]) >= level {
+				headings = headings[:len(headings)-1]
 			}
 			headings = append(headings, strings.Repeat("#", level)+" "+title)
 		} else {
@@ -264,14 +277,6 @@ func splitByMarkdownHeadings(text string) []markdownSection {
 		return []markdownSection{{content: text}}
 	}
 	return sections
-}
-
-// isMarkdownHeading 判断一行是否是 Markdown 标题（1-6 个 # 开头，后跟空格）。
-func isMarkdownHeading(line string) bool {
-	if line == "" || !strings.HasPrefix(line, "#") {
-		return false
-	}
-	return headingLevel(line) > 0
 }
 
 // headingLevel 返回标题层级（1-6），非标题返回 0。
@@ -287,10 +292,40 @@ func headingLevel(line string) int {
 			break
 		}
 	}
-	if level == 0 || level > len(line) || line[level] != ' ' {
+	if level == 0 || level >= len(line) || (line[level] != ' ' && line[level] != '\t') {
 		return 0
 	}
 	return level
+}
+
+type markdownFence struct {
+	marker byte
+	length int
+}
+
+// contains 识别围栏及内部行。关闭围栏需要相同字符且长度至少等于开启围栏。
+func (f *markdownFence) contains(line string) bool {
+	start := strings.TrimLeft(line, " ")
+	if len(line)-len(start) > 3 || len(start) < 3 || (start[0] != '`' && start[0] != '~') {
+		return f.length > 0
+	}
+	marker := start[0]
+	count := 1
+	for count < len(start) && start[count] == marker {
+		count++
+	}
+	suffix := start[count:]
+	if f.length > 0 {
+		if marker == f.marker && count >= f.length && strings.TrimSpace(suffix) == "" {
+			*f = markdownFence{}
+		}
+		return true
+	}
+	if count < 3 || (marker == '`' && strings.ContainsRune(suffix, '`')) {
+		return false
+	}
+	*f = markdownFence{marker: marker, length: count}
+	return true
 }
 
 // normalizeText 预处理文本：CRLF 归一化、压缩多余空行、全角转半角。
@@ -298,23 +333,20 @@ func headingLevel(line string) int {
 func normalizeText(text string) string {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
-	// 仅压缩 3+ 连续换行为 2 个，保留标题层级间的段落分隔
-	for strings.Contains(text, "\n\n\n") {
-		text = strings.ReplaceAll(text, "\n\n\n", "\n\n")
-	}
-
 	lines := strings.Split(text, "\n")
-	inCodeBlock := false
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		// 检测围栏代码块开关（``` 或 ~~~）
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			inCodeBlock = !inCodeBlock
+	normalized := lines[:0]
+	var fence markdownFence
+	blank := false
+	for _, line := range lines {
+		if fence.contains(line) {
+			normalized = append(normalized, line)
+			blank = false
 			continue
 		}
-		if inCodeBlock {
-			continue // 代码块内保留原样（含缩进）
+		if line == "" && blank {
+			continue
 		}
+		blank = line == ""
 		// 代码块外：全角 CJK 标点转半角（BM25 精确匹配用）
 		runes := []rune(line)
 		for j, r := range runes {
@@ -325,7 +357,7 @@ func normalizeText(text string) string {
 				runes[j] = r - 0xFEE0
 			}
 		}
-		lines[i] = string(runes)
+		normalized = append(normalized, string(runes))
 	}
-	return strings.TrimSpace(strings.Join(lines, "\n"))
+	return strings.TrimSpace(strings.Join(normalized, "\n"))
 }

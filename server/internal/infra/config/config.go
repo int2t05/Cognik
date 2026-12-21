@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,21 +15,22 @@ import (
 
 // AppConfig 是顶层配置结构体，包含所有子模块配置。
 type AppConfig struct {
-	AppName   string          `mapstructure:"app_name"` // 应用名称，显示在页面标题和系统通知中
-	DataRoot  string          `mapstructure:"data_root"` // 数据根目录（storage/memory/logs/agent.db 派生自此）
-	Server    ServerConfig    `mapstructure:"server"`
-	Database  DatabaseConfig  `mapstructure:"database"`
-	JWT       JWTConfig       `mapstructure:"jwt"`
-	Storage   StorageConfig   `mapstructure:"storage"`
-	LLM       LLMConfig       `mapstructure:"llm"`
-	Embedding EmbeddingConfig `mapstructure:"embedding"`
-	Rerank    RerankConfig    `mapstructure:"rerank"`
-	AI        AIConfig        `mapstructure:"ai"`
-	Search    SearchConfig    `mapstructure:"search"`
-	CORS      CORSConfig      `mapstructure:"cors"`
-	Parser    ParserConfig    `mapstructure:"parser"`
-	Knowledge KnowledgeConfig `mapstructure:"kb"`
-	Memory    MemoryConfig    `mapstructure:"memory"`
+	AppName             string          `mapstructure:"app_name"`  // 应用名称，显示在页面标题和系统通知中
+	DataRoot            string          `mapstructure:"data_root"` // 数据根目录（storage/memory/logs/agent.db 派生自此）
+	Server              ServerConfig    `mapstructure:"server"`
+	Database            DatabaseConfig  `mapstructure:"database"`
+	JWT                 JWTConfig       `mapstructure:"jwt"`
+	Storage             StorageConfig   `mapstructure:"storage"`
+	LLM                 LLMConfig       `mapstructure:"llm"`
+	Embedding           EmbeddingConfig `mapstructure:"embedding"`
+	Rerank              RerankConfig    `mapstructure:"rerank"`
+	AI                  AIConfig        `mapstructure:"ai"`
+	Search              SearchConfig    `mapstructure:"search"`
+	CORS                CORSConfig      `mapstructure:"cors"`
+	Parser              ParserConfig    `mapstructure:"parser"`
+	Knowledge           KnowledgeConfig `mapstructure:"kb"`
+	Memory              MemoryConfig    `mapstructure:"memory"`
+	runtimeEnvOverrides map[string]bool
 }
 
 // SearchConfig 深度搜索工具链配置（web_search/web_fetch 后端，降级链模式）。
@@ -144,12 +146,11 @@ type EmbeddingConfig struct {
 
 // AIConfig AI 问答配置（ChunkSize/ChunkOverlap 供文档处理管道使用）。
 type AIConfig struct {
-	ChunkSize           int `mapstructure:"chunk_size"`    // 文本分块大小（字符数），默认 500
-	ChunkOverlap        int `mapstructure:"chunk_overlap"` // 分块重叠大小（字符数），默认 100
-	RAGEnabled         bool `mapstructure:"rag_enabled"`     // RAG 检索开关，默认 true
-	TopK               int `mapstructure:"top_k"`         // 默认检索 Top K，默认 5
+	ChunkSize           int     `mapstructure:"chunk_size"`           // 文本分块大小（字符数），默认 500
+	ChunkOverlap        int     `mapstructure:"chunk_overlap"`        // 分块重叠大小（字符数），默认 100
+	TopK                int     `mapstructure:"top_k"`                // 默认检索 Top K，默认 5
 	ConfidenceThreshold float64 `mapstructure:"confidence_threshold"` // 置信度阈值，默认 0.6
-	MaxHistoryMessages int `mapstructure:"max_history_messages"` // 多轮对话历史消息数上限，默认 10
+	MaxHistoryMessages  int     `mapstructure:"max_history_messages"` // 多轮对话历史消息数上限，默认 10
 }
 
 // ParserConfig 文档解析引擎配置（mineru 云端高精度 / local 本地库），mineru 不可用时自动降级。
@@ -163,7 +164,7 @@ type ParserConfig struct {
 type MinerUConfig struct {
 	APIKey   string        `mapstructure:"api_key"`
 	Endpoint string        `mapstructure:"endpoint"` // 默认 https://mineru.net/api/v4
-	Timeout  time.Duration `mapstructure:"timeout"`  // 轮询超时，默认 180s
+	Timeout  time.Duration `mapstructure:"timeout"`  // 云端解析总时限，默认 180s
 }
 
 // PythonConfig 是本地解析可能调用的 Python 解释器路径。
@@ -188,6 +189,10 @@ type MemoryConfig struct {
 // Load 加载配置文件并应用环境变量覆盖。
 // configPath 为空时使用默认路径 ./internal/config/config.yaml。
 func Load(configPath string) (*AppConfig, error) {
+	overrides := make(map[string]bool)
+	for _, key := range runtimeSettingKeys {
+		overrides[key] = os.Getenv(key) != ""
+	}
 	// 加载 .env 文件（Docker Compose 已注入环境变量，找不到文件不报错）
 	_ = godotenv.Load("../.env")
 	_ = godotenv.Load()
@@ -217,6 +222,11 @@ func Load(configPath string) (*AppConfig, error) {
 	if err := v.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("解析配置失败: %w", err)
 	}
+	// Viper 默认忽略空环境变量，显式清空模型后不能重新启用 YAML 中的旧值。
+	if model, ok := os.LookupEnv("COGNIK_EMBEDDING_MODEL"); ok && model == "" {
+		cfg.Embedding.Model = ""
+	}
+	cfg.runtimeEnvOverrides = overrides
 
 	// 从 data_root 派生 storage/memory 路径（未显式配置时）
 	cfg.resolveDataPaths()
@@ -229,15 +239,40 @@ func Load(configPath string) (*AppConfig, error) {
 
 // EnvConfigEntry .env 派生配置项(前端读写,触发后端热加载)。
 type EnvConfigEntry struct {
-	Key   string `json:"key"`
-	Value string `json:"value"`
+	Key      string `json:"key"`
+	Value    string `json:"value"`
+	Editable bool   `json:"editable"`
 }
 
-// GetEnvConfigs 返回 .env 派生的全部配置项(API key 脱敏)。
-// Key 即真实 .env 变量名（如 COGNIK_LLM_MODEL），保证读写同一键空间——
-// UpdateEnvConfig 写回同 key，config.Load 重载即可命中，无映射表漂移风险。
+// runtimeSettingKeys 列出门户可在线更新的字段。
+var runtimeSettingKeys = [...]string{
+	"COGNIK_APP_NAME", "COGNIK_LLM_BASE_URL", "COGNIK_LLM_API_KEY",
+	"COGNIK_LLM_MODEL", "COGNIK_EMBEDDING_API_KEY", "COGNIK_EMBEDDING_MODEL",
+}
+
+// runtimeSetting 返回指定在线配置字段。
+func runtimeSetting(cfg *AppConfig, key string) *string {
+	switch key {
+	case "COGNIK_APP_NAME":
+		return &cfg.AppName
+	case "COGNIK_LLM_BASE_URL":
+		return &cfg.LLM.BaseURL
+	case "COGNIK_LLM_API_KEY":
+		return &cfg.LLM.APIKey
+	case "COGNIK_LLM_MODEL":
+		return &cfg.LLM.Model
+	case "COGNIK_EMBEDDING_MODEL":
+		return &cfg.Embedding.Model
+	case "COGNIK_EMBEDDING_API_KEY":
+		return &cfg.Embedding.APIKey
+	default:
+		return nil
+	}
+}
+
+// GetEnvConfigs 返回使用环境变量名标识的配置项和在线编辑能力。
 func GetEnvConfigs(cfg *AppConfig) []EnvConfigEntry {
-	return []EnvConfigEntry{
+	entries := []EnvConfigEntry{
 		// 通用
 		{Key: "COGNIK_APP_NAME", Value: cfg.AppName},
 		// LLM
@@ -251,7 +286,6 @@ func GetEnvConfigs(cfg *AppConfig) []EnvConfigEntry {
 		{Key: "COGNIK_EMBEDDING_MODEL", Value: cfg.Embedding.Model},
 		{Key: "COGNIK_EMBEDDING_DIMENSION", Value: fmt.Sprintf("%d", cfg.Embedding.Dimension)},
 		// RAG
-		{Key: "COGNIK_AI_RAG_ENABLED", Value: boolStr(cfg.AI.RAGEnabled)},
 		{Key: "COGNIK_AI_TOP_K", Value: fmt.Sprintf("%d", cfg.AI.TopK)},
 		{Key: "COGNIK_AI_CONFIDENCE_THRESHOLD", Value: fmt.Sprintf("%f", cfg.AI.ConfidenceThreshold)},
 		{Key: "COGNIK_AI_MAX_HISTORY_MESSAGES", Value: fmt.Sprintf("%d", cfg.AI.MaxHistoryMessages)},
@@ -264,6 +298,12 @@ func GetEnvConfigs(cfg *AppConfig) []EnvConfigEntry {
 		// Rerank
 		{Key: "COGNIK_RERANK_ENABLED", Value: boolStr(cfg.Rerank.Enabled)},
 	}
+	hasEnvFile := findEnvFile() != ""
+	for i := range entries {
+		key := entries[i].Key
+		entries[i].Editable = hasEnvFile && runtimeSetting(cfg, key) != nil && !cfg.runtimeEnvOverrides[key]
+	}
+	return entries
 }
 
 // boolStr 将 bool 转字符串。
@@ -274,52 +314,121 @@ func boolStr(b bool) string {
 	return "false"
 }
 
-// maskEnvKey 脱敏 API key(仅显示前 8 字符)。
+// maskEnvKey 只显示凭据是否已配置。
 func maskEnvKey(k string) string {
-	if len(k) <= 8 {
-		return "***"
+	if k == "" {
+		return ""
 	}
-	return k[:8] + "..."
+	return "***"
 }
 
-// UpdateEnvConfig 更新 .env 中指定 key 的值,返回新 AppConfig(调用方触发热重建)。
-func UpdateEnvConfig(key, value string) (*AppConfig, error) {
+// PrepareEnvChange 校验在线配置，返回新配置及其文件写入操作。
+func PrepareEnvChange(current *AppConfig, key, value string) (*AppConfig, func() error, error) {
+	next := *current
+	if current.runtimeEnvOverrides[key] {
+		return nil, nil, fmt.Errorf("该配置项由部署环境变量管理")
+	}
+	if err := setRuntimeValue(&next, key, value); err != nil {
+		return nil, nil, err
+	}
+	line, err := godotenv.Marshal(map[string]string{key: value})
+	if err != nil {
+		return nil, nil, fmt.Errorf("配置值无法序列化")
+	}
+	parsed, err := godotenv.Unmarshal(line)
+	if err != nil || parsed[key] != value {
+		return nil, nil, fmt.Errorf("配置值无法按原样保存")
+	}
+	return &next, func() error { return replaceEnvValue(key, line) }, nil
+}
+
+// setRuntimeValue 验证并写入一个在线配置字段。
+func setRuntimeValue(cfg *AppConfig, key, value string) error {
+	field := runtimeSetting(cfg, key)
+	if field == nil || strings.ContainsAny(value, "\r\n\x00") {
+		return fmt.Errorf("配置项不可在线修改或包含无效字符")
+	}
+	switch key {
+	case "COGNIK_LLM_BASE_URL":
+		endpoint, err := url.Parse(value)
+		if err != nil || endpoint.Hostname() == "" || endpoint.User != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") {
+			return fmt.Errorf("模型地址必须是有效的 HTTP 或 HTTPS URL")
+		}
+	case "COGNIK_EMBEDDING_MODEL":
+		if strings.TrimSpace(value) != value || len([]rune(value)) > 128 {
+			return fmt.Errorf("嵌入模型名不能包含首尾空格或超过 128 字符")
+		}
+	case "COGNIK_APP_NAME", "COGNIK_LLM_MODEL":
+		if strings.TrimSpace(value) == "" {
+			return fmt.Errorf("配置项不能为空")
+		}
+	}
+	*field = value
+	return nil
+}
+
+// ReadRuntimeEnv 将共享文件中的在线字段叠加到当前配置。部署注入值保持优先。
+func ReadRuntimeEnv(current *AppConfig) (*AppConfig, error) {
+	path := findEnvFile()
+	if path == "" {
+		return current, nil
+	}
+	fields, err := godotenv.Read(path)
+	if err != nil {
+		return nil, fmt.Errorf("读取在线配置文件失败")
+	}
+	next := *current
+	for _, key := range runtimeSettingKeys {
+		if value, exists := fields[key]; exists && !current.runtimeEnvOverrides[key] {
+			if value == "" && key != "COGNIK_LLM_API_KEY" && key != "COGNIK_EMBEDDING_API_KEY" && key != "COGNIK_EMBEDDING_MODEL" {
+				continue
+			}
+			if err := setRuntimeValue(&next, key, value); err != nil {
+				return nil, fmt.Errorf("校验 %s: %w", key, err)
+			}
+		}
+	}
+	return &next, nil
+}
+
+// replaceEnvValue 在原文件中替换配置行，并保留其他配置和注释。
+func replaceEnvValue(key, line string) error {
 	envFile := findEnvFile()
 	if envFile == "" {
-		return nil, fmt.Errorf(".env 文件未找到")
+		return fmt.Errorf(".env 文件未找到")
 	}
 
 	// 读取现有 .env 行,替换或追加目标 key
 	lines, err := readEnvLines(envFile)
 	if err != nil {
-		return nil, fmt.Errorf("读取 .env 失败: %w", err)
+		return fmt.Errorf("读取 .env 失败: %w", err)
 	}
 
-	found := false
-	for i, line := range lines {
-		if strings.HasPrefix(line, key+"=") {
-			lines[i] = key + "=" + value
-			found = true
-			break
+	replaced := false
+	for i, existing := range lines {
+		candidate := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(existing), "export "))
+		name, _, ok := strings.Cut(candidate, "=")
+		if ok && strings.TrimSpace(name) == key {
+			lines[i] = line
+			replaced = true
 		}
 	}
-	if !found {
-		lines = append(lines, key+"="+value)
+	if !replaced {
+		lines = append(lines, line)
 	}
 
 	if err := writeEnvLines(envFile, lines); err != nil {
-		return nil, fmt.Errorf("写入 .env 失败: %w", err)
+		return fmt.Errorf("写入 .env 失败: %w", err)
 	}
 
-	// 重新加载配置
-	return Load("")
+	return nil
 }
 
 // findEnvFile 查找 .env 文件路径(优先 ../.env)。
 func findEnvFile() string {
-	candidates := []string{"../.env", ".env", "../../.env"}
+	candidates := []string{"../.env", ".env"}
 	for _, p := range candidates {
-		if _, err := os.Stat(p); err == nil {
+		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
 			return p
 		}
 	}
@@ -337,8 +446,31 @@ func readEnvLines(path string) ([]string, error) {
 
 // writeEnvLines 原子写入 .env 文件。
 func writeEnvLines(path string, lines []string) error {
-	content := strings.Join(lines, "\n")
-	return os.WriteFile(path, []byte(content), 0644)
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".cognik-env-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.WriteString(strings.Join(lines, "\n"))
+	if writeErr == nil {
+		writeErr = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+// EmbeddingEndpoint 返回嵌入服务实际使用的模型地址。
+func (c *AppConfig) EmbeddingEndpoint() string {
+	if c.Embedding.BaseURL != "" {
+		return c.Embedding.BaseURL
+	}
+	return c.LLM.BaseURL
 }
 
 // resolveDataPaths 从 data_root 派生 storage/memory 路径。
@@ -410,7 +542,6 @@ func bindEnvs(v *viper.Viper) {
 	// AI
 	v.BindEnv("ai.chunk_size", "COGNIK_AI_CHUNK_SIZE")
 	v.BindEnv("ai.chunk_overlap", "COGNIK_AI_CHUNK_OVERLAP")
-	v.BindEnv("ai.rag_enabled", "COGNIK_AI_RAG_ENABLED")
 	v.BindEnv("ai.top_k", "COGNIK_AI_TOP_K")
 	v.BindEnv("ai.confidence_threshold", "COGNIK_AI_CONFIDENCE_THRESHOLD")
 	v.BindEnv("ai.max_history_messages", "COGNIK_AI_MAX_HISTORY_MESSAGES")
@@ -525,14 +656,13 @@ func setDefaults(v *viper.Viper) {
 	// Embedding
 	v.SetDefault("embedding.base_url", "")
 	v.SetDefault("embedding.api_key", "")
-	v.SetDefault("embedding.model", "") // 无默认值，必须通过环境变量或 LLM 配置指定
+	v.SetDefault("embedding.model", "") // 留空时仅使用文本索引
 	v.SetDefault("embedding.dimension", 1536)
 	v.SetDefault("embedding.timeout", "60s")
 
 	// AI
 	v.SetDefault("ai.chunk_size", 500)
 	v.SetDefault("ai.chunk_overlap", 100)
-	v.SetDefault("ai.rag_enabled", true)
 	v.SetDefault("ai.top_k", 5)
 	v.SetDefault("ai.confidence_threshold", 0.6)
 	v.SetDefault("ai.max_history_messages", 10)

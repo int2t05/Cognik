@@ -22,6 +22,21 @@ type User struct {
 
 func (User) TableName() string { return "users" }
 
+// AuthSession 保存登录会话及其有效期，数据库只保存会话标识。
+type AuthSession struct {
+	ID        string    `gorm:"type:uuid;primaryKey"`
+	UserID    int64     `gorm:"not null;index"`
+	User      User      `gorm:"constraint:OnDelete:CASCADE;"`
+	ExpiresAt time.Time `gorm:"not null;index"`
+}
+
+// AuthLoginFailure 保存各实例共用的登录失败窗口，用户名以摘要为索引。
+type AuthLoginFailure struct {
+	LoginKey  string    `gorm:"type:char(64);primaryKey"`
+	Failures  int       `gorm:"not null"`
+	ExpiresAt time.Time `gorm:"not null;index"`
+}
+
 // RoleNameAdmin 系统管理员角色名常量。
 const RoleNameAdmin = "系统管理员"
 

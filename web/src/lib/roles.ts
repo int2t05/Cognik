@@ -1,9 +1,30 @@
-/** 管理员角色列表。报障人不在列表中。 */
-export const ADMIN_ROLES = ['系统管理员', '团队成员', '知识库管理员'];
+/** 后台入口对应列表或详情 API 的读取权限，顺序用于选择登录后的落点。 */
+const adminRoutes = [
+  { path: '/admin/dashboard', permission: 'dashboard:read' },
+  { path: '/admin/tickets', permission: 'ticket:read' },
+  { path: '/admin/knowledge', permission: 'knowledge:read' },
+  { path: '/admin/users', permission: 'user:manage' },
+  { path: '/admin/roles', permission: 'user:manage' },
+  { path: '/admin/audit', permission: 'audit:read' },
+  { path: '/admin/config/system', permission: 'system:config' },
+];
 
-/** 基于权限判断是否有后台管理访问权（比角色名更稳健，不依赖中文命名）。 */
-export function hasAdminAccess(permissions: string[]): boolean {
-  return permissions.some((p) =>
-    ['dashboard:read', 'user:manage', 'system:config', 'audit:read', 'ticket:manage', 'knowledge:manage'].includes(p),
-  );
+/** 按后台 API 的权限码匹配规则处理精确权限和前缀通配。 */
+function grants(permissions: string[], required: string): boolean {
+  return permissions.some(permission => (
+    permission.endsWith('*')
+      ? required.startsWith(permission.replace(/\*+$/, ''))
+      : permission === required
+  ));
+}
+
+/** 判断后台页面入口是否可用，具体操作由对应 API 检查实时权限。 */
+export function canAccessAdminRoute(pathname: string, permissions: string[]): boolean {
+  const route = adminRoutes.find(({ path }) => pathname === path || pathname.startsWith(`${path}/`));
+  return !!route && grants(permissions, route.permission);
+}
+
+/** 登录后优先打开有权限的后台页面。 */
+export function loginDestination(permissions: string[]): string {
+  return adminRoutes.find(route => grants(permissions, route.permission))?.path ?? '/portal/chat';
 }

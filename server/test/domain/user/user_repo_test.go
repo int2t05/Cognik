@@ -12,9 +12,8 @@ import (
 	"time"
 
 	"cognik/internal/domain/user/account"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/shared/model"
+	"cognik/test/shared/dbutil"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,41 +23,9 @@ import (
 // setupUserTestDB 初始化测试数据库连接并确保 users 表存在。
 func setupUserTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-
-	dbCfg := config.DatabaseConfig{
-		Host:     "localhost",
-		Port:     5432,
-		User:     "cognik",
-		Password: "cognik_dev",
-		DBName:   "cognik_test",
-		SSLMode:  "disable",
-	}
-
-	db, err := database.Init(dbCfg)
-	if err != nil {
-		t.Fatalf("初始化数据库失败: %v", err)
-	}
-
-	if err := database.AutoMigrate(db, 1536); err != nil {
-		t.Fatalf("AutoMigrate 失败: %v", err)
-	}
+	db := dbutil.Open(t)
 
 	// 确保 users 表存在
-	err = db.Exec(`CREATE TABLE IF NOT EXISTS users (
-		id BIGSERIAL PRIMARY KEY,
-		username VARCHAR(64) NOT NULL UNIQUE,
-		password_hash VARCHAR(255) NOT NULL,
-		real_name VARCHAR(64) NOT NULL,
-		phone VARCHAR(11) NOT NULL,
-		email VARCHAR(128),
-		status SMALLINT NOT NULL DEFAULT 1,
-		first_login BOOLEAN NOT NULL DEFAULT TRUE,
-		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-	)`).Error
-	if err != nil {
-		t.Fatalf("创建 users 表失败: %v", err)
-	}
 
 	return db
 }

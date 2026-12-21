@@ -100,8 +100,8 @@ export function uploadFileXHR(
 }
 
 /** uploadAsset 通用文件上传（文章内嵌图片/附件），返回 { url, filename }。 */
-export function uploadAsset(file: File, onProgress?: (p: UploadProgress) => void): Promise<AssetUploadResult> {
+export function uploadAsset(file: File, articleId: number, onProgress?: (p: UploadProgress) => void): Promise<AssetUploadResult> {
   const fd = new FormData();
   fd.append('file', file);
-  return createXHRUpload<AssetUploadResult>('/api/v1/admin/files/upload', fd, { onProgress, timeout: 5 * 60 * 1000 });
+  return createXHRUpload<AssetUploadResult>(`/api/v1/admin/files/upload?article_id=${articleId}`, fd, { onProgress, timeout: 5 * 60 * 1000 });
 }

@@ -80,8 +80,9 @@ func (s *eventStore[E]) replay(since int) []E {
 // run 单次 Agent 运行的事件流。Broadcaster（实时 fan-out）与 EventStore（重放缓冲）职责分离。
 type run[E any] struct {
 	mu        sync.Mutex
-	store     eventStore[E]   // 有界环形缓冲（重放）
-	subs      map[int]chan E  // 订阅者通道（实时 fan-out）
+	baseSeq   int
+	store     eventStore[E]  // 有界环形缓冲（重放）
+	subs      map[int]chan E // 订阅者通道（实时 fan-out）
 	nextSubID int
 	cancel    context.CancelFunc // 取消 detached 生成
 	finished  bool
@@ -102,15 +103,26 @@ func NewGateway[E any](setSeq func(evt E, seq int) E) *Gateway[E] {
 
 // Start 登记一个 run（生产者即将开始）；若该 run 已有未完成的生成则拒绝。
 func (g *Gateway[E]) Start(runID string, cancel context.CancelFunc) error {
+	return g.StartAt(runID, cancel, 0)
+}
+
+// StartAt 从已保存快照之后继续编号。
+func (g *Gateway[E]) StartAt(runID string, cancel context.CancelFunc, nextSeq int) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if r, ok := g.runs[runID]; ok && !r.finished {
-		return ErrRunInProgress
+	if r, ok := g.runs[runID]; ok {
+		r.mu.Lock()
+		finished := r.finished
+		r.mu.Unlock()
+		if !finished {
+			return ErrRunInProgress
+		}
 	}
 	g.runs[runID] = &run[E]{
-		store: eventStore[E]{buffer: make([]E, eventStoreCap)}, // 定长环形缓冲（len==cap，索引覆盖写入）
-		subs:  make(map[int]chan E),
-		cancel: cancel,
+		baseSeq: nextSeq,
+		store:   eventStore[E]{buffer: make([]E, eventStoreCap)}, // 定长环形缓冲（len==cap，索引覆盖写入）
+		subs:    make(map[int]chan E),
+		cancel:  cancel,
 	}
 	return nil
 }
@@ -123,7 +135,7 @@ func (g *Gateway[E]) Publish(runID string, evt E) {
 	}
 	r.mu.Lock()
 	// setSeq 对齐：seq = 当前缓冲长度（下标），保证 Subscribe(since) 回放位置正确
-	evt = g.setSeq(evt, r.store.len)
+	evt = g.setSeq(evt, r.baseSeq+r.store.len)
 	r.store.append(evt)
 	for id, ch := range r.subs {
 		select {
@@ -146,7 +158,7 @@ func (g *Gateway[E]) Subscribe(runID string, since int) (replay []E, ch <-chan E
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	replay = r.store.replay(since)
+	replay = r.store.replay(since - r.baseSeq)
 	// 已结束的 run：只回放，不注册通道，返回已关闭的空通道。
 	if r.finished {
 		closed := make(chan E)
@@ -205,8 +217,6 @@ func (g *Gateway[E]) Cancel(runID string) bool {
 		return false
 	}
 	cancel()
-	// 立即标记为已结束（不等 runAgent goroutine 退出），允许新请求覆盖
-	g.Finish(runID)
 	return true
 }
 

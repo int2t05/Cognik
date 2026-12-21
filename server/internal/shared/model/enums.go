@@ -21,13 +21,14 @@ const (
 	TicketSourcePortal          int16 = 1 // 门户提交
 	TicketSourceChat            int16 = 2 // 问答转工单
 	TicketSourceKnowledgeReview int16 = 3 // 知识库自动复核（上传/元数据补全时系统创建）
+	TicketSourceTurbo           int16 = 4 // Turbo Agent 根据检索缺口提出
 )
 
 // 文章来源类型
 const (
-	SourceTypeManual        int16 = 1 // 手动创建
-	SourceTypeUpload        int16 = 2 // 文档上传
-	SourceTypeDeepResearch  int16 = 3 // 深度搜索生成
+	SourceTypeManual       int16 = 1 // 手动创建
+	SourceTypeUpload       int16 = 2 // 文档上传
+	SourceTypeDeepResearch int16 = 3 // 深度搜索生成
 )
 
 // 工单操作类型
@@ -55,7 +56,7 @@ const (
 	MessageTypeTicketSupplement  = "ticket_supplement"  // 工单补充信息
 	MessageTypeTicketResolved    = "ticket_resolved"    // 工单已解决
 	MessageTypeTicketClosed      = "ticket_closed"      // 工单已关闭
-	MessageTypeTicketOverdue      = "ticket_overdue"     // 工单处理超时
+	MessageTypeTicketOverdue     = "ticket_overdue"     // 工单处理超时
 	MessageTypeKnowledgeApproved = "knowledge_approved" // 知识文章审核通过
 	MessageTypeKnowledgeRejected = "knowledge_rejected" // 知识文章审核驳回
 	MessageTypeSystem            = "system"             // 系统通知

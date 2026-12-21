@@ -6,6 +6,8 @@ package tools
 import (
 	"fmt"
 	"path/filepath"
+
+	"cognik/internal/shared/pkg/textutil"
 )
 
 // safeJoin 将相对路径安全拼接到 workDir，防止路径穿越（.. / 绝对路径）。
@@ -36,5 +38,5 @@ func truncate(s string, maxBytes int64) string {
 	if int64(len(s)) <= maxBytes {
 		return s
 	}
-	return s[:maxBytes] + "\n...[truncated]"
+	return textutil.PrefixBytes(s, int(maxBytes)) + "\n...[truncated]"
 }

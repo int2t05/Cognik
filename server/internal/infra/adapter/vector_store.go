@@ -4,11 +4,13 @@ package adapter
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"strings"
+
+	"cognik/internal/shared/model"
 
 	"gorm.io/gorm"
 )
@@ -25,8 +27,8 @@ type VectorStore interface {
 	// CosineSearch 余弦相似度检索（使用 pgvector <=> 算子）。
 	CosineSearch(ctx context.Context, kbID int64, embedding []float32, topK int) ([]SearchResult, error)
 
-	// CosineSearchFiltered 带 metadata 过滤的余弦检索（articleType 精确 + tags 任一）。
-	CosineSearchFiltered(ctx context.Context, kbID int64, embedding []float32, topK int, articleType string, tags []string) ([]SearchResult, error)
+	// CosineSearchFiltered 支持向量模型和文章属性过滤的余弦检索。
+	CosineSearchFiltered(ctx context.Context, kbID int64, embedding []float32, topK int, filter VectorSearchFilter) ([]SearchResult, error)
 
 	// DeleteByArticle 删除指定文章的所有向量分块。
 	DeleteByArticle(ctx context.Context, articleID int64) error
@@ -47,8 +49,15 @@ type VectorStore interface {
 	// GetChunksByArticle 获取指定文章的所有分块内容（不含向量）。
 	GetChunksByArticle(ctx context.Context, articleID int64) ([]ChunkContent, error)
 
-	// GetChunkSnapshots 获取分块快照（含 chunk_hash 和 embedding::text），用于增量发布复用旧 embedding。
+	// GetChunkSnapshots 获取增量发布所需的正文哈希、模型及向量。
 	GetChunkSnapshots(ctx context.Context, articleID int64) ([]ChunkSnapshot, error)
+}
+
+// VectorSearchFilter 约束参与向量比较的模型和文章属性。
+type VectorSearchFilter struct {
+	EmbeddingModel string
+	ArticleType    string
+	Tags           []string
 }
 
 // =============================================================================
@@ -69,6 +78,7 @@ type VectorChunk struct {
 
 // SearchResult 向量检索结果。
 type SearchResult struct {
+	FullBody   bool    `json:"-"` // 分块与已发布标题和正文完全一致，且未被裁剪
 	ChunkID    int64   `json:"chunk_id"`
 	ArticleID  int64   `json:"article_id"`
 	Content    string  `json:"content"`
@@ -83,11 +93,12 @@ type ChunkContent struct {
 	ChunkIndex int    `json:"chunk_index"`
 }
 
-// ChunkSnapshot 分块快照（含 chunk_hash 和 embedding::text），用于增量发布比对。
+// ChunkSnapshot 分块快照，按正文哈希及模型判断向量能否复用。
 // EmbeddingText 由 ParsePgVectorText 还原为 []float32。
 type ChunkSnapshot struct {
-	ChunkHash     string `json:"chunk_hash"`
-	EmbeddingText string `json:"embedding_text"`
+	ChunkHash      string `json:"chunk_hash"`
+	EmbeddingText  string `json:"embedding_text"`
+	EmbeddingModel string `json:"embedding_model"`
 }
 
 // =============================================================================
@@ -124,6 +135,9 @@ func (s *PgvectorStore) Close() error { return nil }
 // BatchInsert — 批量写入向量
 // =============================================================================
 
+// vectorWriteBatchSize 将单条 INSERT 限制在 4096 个绑定参数，并限制单批向量编码开销。
+const vectorWriteBatchSize = 512
+
 // BatchInsert 批量写入分块向量。
 func (s *PgvectorStore) BatchInsert(ctx context.Context, chunks []VectorChunk) error {
 	if len(chunks) == 0 {
@@ -148,27 +162,18 @@ func (s *PgvectorStore) BatchInsert(ctx context.Context, chunks []VectorChunk) e
 		}
 	}
 
-	query := `INSERT INTO knowledge_chunks
-		(article_id, kb_id, content, chunk_index, embedding, embedding_model, vector_dimension, chunk_hash, created_at)
-		VALUES `
-
-	var placeholders []string
-	var args []interface{}
-	for i, c := range chunks {
-		base := i * 8
-		placeholders = append(placeholders,
-			fmt.Sprintf("($%d, $%d, $%d, $%d, $%d::halfvec, $%d, $%d, $%d, NOW())",
-				base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8))
-		args = append(args, c.ArticleID, c.KBID, c.Content, c.ChunkIndex,
-			float32ToPgVector(c.Embedding), c.EmbeddingModel, c.VectorDimension, c.ChunkHash)
-	}
-
-	query += strings.Join(placeholders, ", ")
-	_, err := s.db.ExecContext(ctx, query, args...)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("批量写入向量失败 (count=%d): %w", len(chunks), err)
+		return fmt.Errorf("开启批量向量写入事务失败: %w", err)
 	}
-	return nil
+	defer tx.Rollback()
+	if err := insertVectorBatches(chunks, func(query string, args ...any) error {
+		_, err := tx.ExecContext(ctx, query, args...)
+		return err
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // =============================================================================
@@ -177,18 +182,11 @@ func (s *PgvectorStore) BatchInsert(ctx context.Context, chunks []VectorChunk) e
 
 // CosineSearch 使用 <=> 算子检索 topK 相似向量；1 - 距离 = 相似度分数。
 func (s *PgvectorStore) CosineSearch(ctx context.Context, kbID int64, embedding []float32, topK int) ([]SearchResult, error) {
-	return s.CosineSearchFiltered(ctx, kbID, embedding, topK, "", nil)
+	return s.CosineSearchFiltered(ctx, kbID, embedding, topK, VectorSearchFilter{})
 }
 
-// CosineSearchWithFilter 带 tags 过滤的向量检索（遗留，等价于无 articleType）。
-// tags 为空时不加过滤；非空时用 JSONB ?| 操作符匹配任一标签。
-func (s *PgvectorStore) CosineSearchWithFilter(ctx context.Context, kbID int64, embedding []float32, topK int, tags []string) ([]SearchResult, error) {
-	return s.CosineSearchFiltered(ctx, kbID, embedding, topK, "", tags)
-}
-
-// CosineSearchFiltered 带 metadata 过滤的向量检索。
-// articleType 非空时精确匹配；tags 非空时用 JSONB ?| 匹配任一标签。
-func (s *PgvectorStore) CosineSearchFiltered(ctx context.Context, kbID int64, embedding []float32, topK int, articleType string, tags []string) ([]SearchResult, error) {
+// CosineSearchFiltered 查询发布完成且符合指定模型与元数据筛选条件的分块。
+func (s *PgvectorStore) CosineSearchFiltered(ctx context.Context, kbID int64, embedding []float32, topK int, filter VectorSearchFilter) ([]SearchResult, error) {
 	if len(embedding) == 0 {
 		return nil, fmt.Errorf("embedding 为空，无法执行向量检索 (kb_id=%d)", kbID)
 	}
@@ -198,78 +196,82 @@ func (s *PgvectorStore) CosineSearchFiltered(ctx context.Context, kbID int64, em
 		topK = 100
 	}
 
-	query := `SELECT kc.id, kc.article_id, kc.content, kc.chunk_index,
+	query := `SELECT kc.id, kc.article_id, kc.content, kc.chunk_index, ` + model.FullArticleBodySQL + `,
 		1 - (kc.embedding <=> $1::halfvec) AS score
 		FROM knowledge_chunks kc
-		JOIN knowledge_articles ka ON ka.id = kc.article_id
-		WHERE kc.kb_id = $2 AND ka.status = 4`
+		JOIN knowledge_articles ka ON ka.id = kc.article_id AND ka.kb_id = kc.kb_id
+		JOIN knowledge_bases kb ON kb.id=kc.kb_id AND kb.owner_id IS NULL AND kb.organization_id IS NULL AND NOT kb.text_only
+ WHERE kc.kb_id = $2 AND kc.embedding IS NOT NULL AND ka.status = 4
+			AND (ka.process_status = 'completed' OR ka.serving_previous_index)`
 	args := []interface{}{float32ToPgVector(embedding), kbID}
-
-	// metadata 过滤：article_type 精确匹配 + tags JSONB ?| 任一匹配
-	// HNSW 不支持 pre-filter，WHERE 在取 topK 候选后应用（post-filter）
-	paramIdx := 3
-	if articleType != "" {
-		query += fmt.Sprintf(` AND ka.article_type = $%d`, paramIdx)
-		args = append(args, articleType)
-		paramIdx++
-	}
-	if len(tags) > 0 {
-		tagsJSON, _ := json.Marshal(tags)
-		query += fmt.Sprintf(` AND ka.tags ?| $%d::jsonb`, paramIdx)
-		args = append(args, string(tagsJSON))
+	if filter.EmbeddingModel != "" {
+		query += fmt.Sprintf(" AND kc.embedding_model = $%d", len(args)+1)
+		args = append(args, filter.EmbeddingModel)
 	}
 
-	query += ` ORDER BY kc.embedding <=> $1::halfvec LIMIT ` + fmt.Sprintf("%d", topK)
+	// 类型精确匹配，标签匹配任一项。
+	if filter.ArticleType != "" {
+		query += fmt.Sprintf(` AND ka.article_type = $%d`, len(args)+1)
+		args = append(args, filter.ArticleType)
+	}
+	if len(filter.Tags) > 0 {
+		query += fmt.Sprintf(` AND ka.tags ?| $%d::text[]`, len(args)+1)
+		args = append(args, filter.Tags)
+	}
 
-	// efSearch>0 时在只读事务内 SET LOCAL，作用域限单连接（连接池安全）。
-	// SET LOCAL 不接受参数占位符，用 %d（int 不可能注入）。
-	var (
-		results []SearchResult
-		err     error
-	)
-	if s.efSearch > 0 {
-		tx, txErr := s.db.BeginTx(ctx, nil)
-		if txErr != nil {
-			return nil, fmt.Errorf("开启 ef_search 事务失败 (kb_id=%d): %w", kbID, txErr)
+	limit := fmt.Sprintf(" LIMIT %d", topK)
+	search := func(runQuery func(context.Context, string, ...any) (*sql.Rows, error)) ([]SearchResult, error) {
+		run := func(order string) ([]SearchResult, error) {
+			rows, err := runQuery(ctx, query+order+limit, args...)
+			if err != nil {
+				return nil, err
+			}
+			return scanSearchRows(rows, kbID)
 		}
-		defer tx.Rollback()
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf("SET LOCAL hnsw.ef_search = %d", s.efSearch)); err != nil {
-			return nil, fmt.Errorf("设置 ef_search 失败: %w", err)
-		}
-		rows, qerr := tx.QueryContext(ctx, query, args...)
-		results, err = scanSearchRows(rows, kbID)
-		if err == nil {
-			err = qerr
-		}
+		results, err := run(` ORDER BY kc.embedding <=> $1::halfvec`)
 		if err != nil {
 			return nil, err
 		}
-		if err := tx.Commit(); err != nil {
-			return nil, fmt.Errorf("提交 ef_search 事务失败 (kb_id=%d): %w", kbID, err)
+		if len(results) >= topK {
+			return results, nil
 		}
-	} else {
-		rows, qerr := s.db.QueryContext(ctx, query, args...)
-		results, err = scanSearchRows(rows, kbID)
-		if err == nil {
-			err = qerr
-		}
-		if err != nil {
-			return nil, err
-		}
+
+		// HNSW 先取近邻再应用筛选，候选不足时对符合条件的向量做精确排序。
+		// 加零保持距离顺序，同时让规划器不使用 HNSW 的近似排序。
+		return run(` AND kc.embedding <=> $1::halfvec < 'Infinity'::float8
+			ORDER BY (kc.embedding <=> $1::halfvec) + 0`)
+	}
+
+	if s.efSearch <= 0 {
+		return search(s.db.QueryContext)
+	}
+
+	// SET LOCAL 仅在当前事务内生效，避免影响连接池中的后续查询。
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("开启 ef_search 事务失败 (kb_id=%d): %w", kbID, err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("SET LOCAL hnsw.ef_search = %d", s.efSearch)); err != nil {
+		return nil, fmt.Errorf("设置 ef_search 失败: %w", err)
+	}
+	results, err := search(tx.QueryContext)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("提交 ef_search 事务失败 (kb_id=%d): %w", kbID, err)
 	}
 	return results, nil
 }
 
-// scanSearchRows 扫描向量检索结果；调用方负责 QueryContext 错误（rows 为 nil 时返回 nil）。
+// scanSearchRows 读取并关闭向量检索结果。
 func scanSearchRows(rows *sql.Rows, kbID int64) ([]SearchResult, error) {
-	if rows == nil {
-		return nil, nil
-	}
 	defer rows.Close()
 	var results []SearchResult
 	for rows.Next() {
 		var r SearchResult
-		if err := rows.Scan(&r.ChunkID, &r.ArticleID, &r.Content, &r.ChunkIndex, &r.Score); err != nil {
+		if err := rows.Scan(&r.ChunkID, &r.ArticleID, &r.Content, &r.ChunkIndex, &r.FullBody, &r.Score); err != nil {
 			return nil, fmt.Errorf("扫描检索结果失败 (kb_id=%d): %w", kbID, err)
 		}
 		results = append(results, r)
@@ -303,6 +305,9 @@ func (s *PgvectorStore) DeleteByKB(ctx context.Context, kbID int64) error {
 
 // ReplaceVectors 原子替换文章向量（事务内先删旧后写新，回滚时旧向量完整恢复）。
 func (s *PgvectorStore) ReplaceVectors(ctx context.Context, articleID int64, chunks []VectorChunk) error {
+	if len(chunks) == 0 {
+		return fmt.Errorf("替换索引时至少需要一个分块")
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("ReplaceVectors 开启事务失败: %w", err)
@@ -314,9 +319,11 @@ func (s *PgvectorStore) ReplaceVectors(ctx context.Context, articleID int64, chu
 		return fmt.Errorf("ReplaceVectors 删除旧向量失败: %w", err)
 	}
 
-	query, args := buildInsertChunksSQL(chunks)
-	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
-		return fmt.Errorf("ReplaceVectors 写入新向量失败 (count=%d): %w", len(chunks), err)
+	if err := insertVectorBatches(chunks, func(query string, args ...any) error {
+		_, err := tx.ExecContext(ctx, query, args...)
+		return err
+	}); err != nil {
+		return err
 	}
 
 	return tx.Commit()
@@ -325,28 +332,52 @@ func (s *PgvectorStore) ReplaceVectors(ctx context.Context, articleID int64, chu
 // ReplaceVectorsWithTx 在调用方提供的 GORM 事务内替换向量（不自管 Begin/Commit）。
 // 用于发布终态原子提交：向量写入与 process_status='completed' 同一事务，避免孤儿向量。
 func (s *PgvectorStore) ReplaceVectorsWithTx(ctx context.Context, tx *gorm.DB, articleID int64, chunks []VectorChunk) error {
-	if err := tx.WithContext(ctx).Exec("DELETE FROM knowledge_chunks WHERE article_id = ?", articleID).Error; err != nil {
+	if len(chunks) == 0 {
+		return fmt.Errorf("替换索引时至少需要一个分块")
+	}
+	tx = tx.WithContext(ctx)
+	if err := tx.Exec("DELETE FROM knowledge_chunks WHERE article_id = ?", articleID).Error; err != nil {
 		return fmt.Errorf("ReplaceVectorsWithTx 删除旧向量失败: %w", err)
 	}
-	query, args := buildInsertChunksSQL(chunks)
-	if err := tx.WithContext(ctx).Exec(query, args...).Error; err != nil {
-		return fmt.Errorf("ReplaceVectorsWithTx 写入新向量失败 (count=%d): %w", len(chunks), err)
+	return insertVectorBatches(chunks, func(query string, args ...any) error {
+		return tx.Exec(query, args...).Error
+	})
+}
+
+// insertVectorBatches 在调用方事务内分批写入，同一批失败会中止后续批次。
+func insertVectorBatches(chunks []VectorChunk, exec func(string, ...any) error) error {
+	for i, ch := range chunks {
+		if len(ch.Embedding) == 0 && (ch.EmbeddingModel != "" || ch.VectorDimension != 0) {
+			return fmt.Errorf("分块 %d 声明了向量模型或维度但缺少向量", i)
+		}
+	}
+	start := 0
+	for batch := range slices.Chunk(chunks, vectorWriteBatchSize) {
+		query, args := buildInsertChunksSQL(batch)
+		if err := exec(query, args...); err != nil {
+			return fmt.Errorf("写入向量批次失败（分块 %d–%d，共 %d）: %w", start+1, start+len(batch), len(chunks), err)
+		}
+		start += len(batch)
 	}
 	return nil
 }
 
 // buildInsertChunksSQL 构造批量 INSERT 语句与参数（halfvec 半精度向量）。
-func buildInsertChunksSQL(chunks []VectorChunk) (string, []interface{}) {
+func buildInsertChunksSQL(chunks []VectorChunk) (string, []any) {
 	query := "INSERT INTO knowledge_chunks (article_id, kb_id, content, chunk_index, embedding, embedding_model, vector_dimension, chunk_hash, created_at) VALUES "
-	var placeholders []string
-	var args []interface{}
+	placeholders := make([]string, 0, len(chunks))
+	args := make([]any, 0, len(chunks)*8)
 	for i, ch := range chunks {
 		base := i * 8
 		placeholders = append(placeholders,
 			fmt.Sprintf("($%d, $%d, $%d, $%d, $%d::halfvec, $%d, $%d, $%d, NOW())",
 				base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8))
+		var embedding any
+		if len(ch.Embedding) > 0 {
+			embedding = float32ToPgVector(ch.Embedding)
+		}
 		args = append(args, ch.ArticleID, ch.KBID, ch.Content, ch.ChunkIndex,
-			float32ToPgVector(ch.Embedding), ch.EmbeddingModel, ch.VectorDimension, ch.ChunkHash)
+			embedding, ch.EmbeddingModel, ch.VectorDimension, ch.ChunkHash)
 	}
 	query += strings.Join(placeholders, ", ")
 	return query, args
@@ -384,10 +415,10 @@ func (s *PgvectorStore) GetChunksByArticle(ctx context.Context, articleID int64)
 	return chunks, rows.Err()
 }
 
-// GetChunkSnapshots 获取分块快照（含 chunk_hash 和 embedding::text），用于增量发布复用。
+// GetChunkSnapshots 获取分块快照，用于判断已存向量能否复用。
 func (s *PgvectorStore) GetChunkSnapshots(ctx context.Context, articleID int64) ([]ChunkSnapshot, error) {
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT chunk_hash, embedding::text FROM knowledge_chunks WHERE article_id = $1 ORDER BY chunk_index",
+		"SELECT chunk_hash, COALESCE(embedding::text, ''), embedding_model FROM knowledge_chunks WHERE article_id = $1 ORDER BY chunk_index",
 		articleID)
 	if err != nil {
 		return nil, fmt.Errorf("查询分块快照失败 (article_id=%d): %w", articleID, err)
@@ -397,7 +428,7 @@ func (s *PgvectorStore) GetChunkSnapshots(ctx context.Context, articleID int64) 
 	var snapshots []ChunkSnapshot
 	for rows.Next() {
 		var ss ChunkSnapshot
-		if err := rows.Scan(&ss.ChunkHash, &ss.EmbeddingText); err != nil {
+		if err := rows.Scan(&ss.ChunkHash, &ss.EmbeddingText, &ss.EmbeddingModel); err != nil {
 			return nil, fmt.Errorf("扫描分块快照失败: %w", err)
 		}
 		snapshots = append(snapshots, ss)

@@ -10,11 +10,21 @@
 package integration_test
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"testing"
+	"time"
 
+	"cognik/internal/domain/system/audit"
+	"cognik/internal/domain/system/message"
+	ticketdomain "cognik/internal/domain/ticket"
+	"cognik/internal/infra/runtime"
+	"cognik/internal/shared/dto/request"
+	"cognik/internal/shared/model"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // ── Portal Create ────────────────────────────────────────
@@ -222,6 +232,87 @@ func TestAPI_Ticket_AdminResolve(t *testing.T) {
 		map[string]string{"action": "resolve", "result": "fixed"}), 0)
 }
 
+// 通知插入失败回滚状态与审计，重试后只写一条消息。
+func TestAPI_Ticket_NotificationRollback(t *testing.T) {
+	ts := startAPITestServer(t)
+	defer ts.close()
+	id := ts.seedTicket(t, "notification rollback", "fixture", "13800003014")
+	require.NoError(t, ts.DB.Model(&model.Ticket{}).Where("id = ?", id).Update("status", model.TicketStatusProcessing).Error)
+	require.NoError(t, ts.DB.Exec("ALTER TABLE messages ADD CONSTRAINT fixture_no_resolved CHECK (type <> 'ticket_resolved') NOT VALID").Error)
+	defer func() {
+		require.NoError(t, ts.DB.Exec("ALTER TABLE messages DROP CONSTRAINT IF EXISTS fixture_no_resolved").Error)
+	}()
+
+	path := fmt.Sprintf("/api/v1/admin/tickets/%d/status", id)
+	body := map[string]string{"action": "resolve", "result": "fixed"}
+	assertServerError(t, ts.doAuth(t, http.MethodPatch, path, body))
+	var current model.Ticket
+	require.NoError(t, ts.DB.First(&current, id).Error)
+	require.Equal(t, model.TicketStatusProcessing, current.Status)
+	var records, audits int64
+	require.NoError(t, ts.DB.Model(&model.TicketRecord{}).Where("ticket_id = ?", id).Count(&records).Error)
+	require.NoError(t, ts.DB.Model(&model.AuditLog{}).Where("action = ?", "ticket.resolve").Count(&audits).Error)
+	require.Zero(t, records)
+	require.Zero(t, audits)
+
+	require.NoError(t, ts.DB.Exec("ALTER TABLE messages DROP CONSTRAINT fixture_no_resolved").Error)
+	assertOK(t, ts.doAuth(t, http.MethodPatch, path, body))
+	assertBadRequest(t, ts.doAuth(t, http.MethodPatch, path, body))
+	var count int64
+	require.NoError(t, ts.DB.Model(&model.Message{}).Where("related_id = ? AND type = ?", id, model.MessageTypeTicketResolved).Count(&count).Error)
+	require.EqualValues(t, 1, count)
+}
+
+// 并发扫描同一时限只新增一条消息，延后的时限可以再次提醒。
+func TestAPI_Ticket_OverdueDeduplication(t *testing.T) {
+	ts := startAPITestServer(t)
+	defer ts.close()
+	id := ts.seedTicket(t, "overdue", "fixture", "13800003014")
+	now := time.Now().UTC().Truncate(time.Second)
+	require.NoError(t, ts.DB.Model(&model.Ticket{}).Where("id = ?", id).Update("deadline_at", now.Add(-time.Hour)).Error)
+	service := func() *ticketdomain.TicketService {
+		return ticketdomain.NewTicketService(ticketdomain.NewTicketRepo(ts.DB),
+			audit.NewAuditService(audit.NewAuditRepo(ts.DB)), runtime.NewGormTxManager(ts.DB),
+			message.NewMessageService(message.NewMessageRepo(ts.DB)), nil, nil)
+	}
+	require.NoError(t, ts.DB.Exec("ALTER TABLE messages ADD CONSTRAINT fixture_no_overdue CHECK (type <> 'ticket_overdue') NOT VALID").Error)
+	defer func() {
+		require.NoError(t, ts.DB.Exec("ALTER TABLE messages DROP CONSTRAINT IF EXISTS fixture_no_overdue").Error)
+	}()
+	sent, err := service().ScanOverdueTickets(t.Context(), now)
+	require.NoError(t, err)
+	require.Zero(t, sent)
+	var unclaimed model.Ticket
+	require.NoError(t, ts.DB.First(&unclaimed, id).Error)
+	require.Nil(t, unclaimed.OverdueNotifiedDeadline)
+	require.NoError(t, ts.DB.Exec("ALTER TABLE messages DROP CONSTRAINT fixture_no_overdue").Error)
+	type result struct {
+		sent int64
+		err  error
+	}
+	results := make(chan result, 2)
+	for range 2 {
+		go func() {
+			sent, err := service().ScanOverdueTickets(t.Context(), now)
+			results <- result{sent, err}
+		}()
+	}
+	first, second := <-results, <-results
+	require.NoError(t, first.err)
+	require.NoError(t, second.err)
+	require.EqualValues(t, 1, first.sent+second.sent)
+	require.NoError(t, ts.DB.Model(&model.Ticket{}).Where("id = ?", id).Update("deadline_at", now.Add(time.Minute)).Error)
+	sent, err = service().ScanOverdueTickets(t.Context(), now)
+	require.NoError(t, err)
+	require.Zero(t, sent)
+	sent, err = service().ScanOverdueTickets(t.Context(), now.Add(2*time.Minute))
+	require.NoError(t, err)
+	require.EqualValues(t, 1, sent)
+	var count int64
+	require.NoError(t, ts.DB.Model(&model.Message{}).Where("related_id = ? AND type = ?", id, model.MessageTypeTicketOverdue).Count(&count).Error)
+	require.EqualValues(t, 2, count)
+}
+
 func TestAPI_Ticket_AdminClose(t *testing.T) {
 	ts := startAPITestServer(t)
 	defer ts.close()
@@ -242,6 +333,100 @@ func TestAPI_Ticket_AdminCloseResolved(t *testing.T) {
 	// 已解决不能再关闭
 	assertBadRequest(t, ts.doAuth(t, http.MethodPatch, fmt.Sprintf("/api/v1/admin/tickets/%d/status", id),
 		map[string]string{"action": "close", "result": "x"}))
+}
+
+type pauseAutoCloseAudit struct {
+	audit.AuditWriter
+	entered chan struct{}
+}
+
+func (a pauseAutoCloseAudit) WriteWithTx(ctx context.Context, tx *gorm.DB, operatorID int64, action, targetType string, targetID int64, detail string) error {
+	if action == "ticket.auto_close" {
+		close(a.entered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return a.AuditWriter.WriteWithTx(ctx, tx, operatorID, action, targetType, targetID, detail)
+}
+
+// 调度器停止发生在自动关闭已锁行、手动关闭正在等待时。
+func TestAPI_Ticket_CancelAutoCloseWhileManualCloseWaits(t *testing.T) {
+	ts := startAPITestServer(t)
+	defer ts.close()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	id := ts.seedTicket(t, "concurrent close", "fixture", "13800003036")
+	require.NoError(t, ts.DB.Model(&model.Ticket{}).Where("id = ?", id).Update("created_at", time.Now().Add(-8*24*time.Hour)).Error)
+	writer := audit.NewAuditService(audit.NewAuditRepo(ts.DB))
+	gate := pauseAutoCloseAudit{AuditWriter: writer, entered: make(chan struct{})}
+	service := func(a audit.AuditWriter) *ticketdomain.TicketService {
+		return ticketdomain.NewTicketService(ticketdomain.NewTicketRepo(ts.DB), a, runtime.NewGormTxManager(ts.DB),
+			message.NewMessageService(message.NewMessageRepo(ts.DB)), nil, nil)
+	}
+	scheduler := runtime.NewScheduler(service(gate))
+	scheduler.Start(ctx)
+	defer scheduler.Stop()
+	select {
+	case <-gate.entered:
+	case <-ctx.Done():
+		t.Fatal("自动关闭没有进入事务检查点")
+	}
+	manual := make(chan error, 1)
+	go func() {
+		manual <- service(writer).UpdateStatus(ctx, id, ts.AdminID, request.UpdateTicketStatusRequest{Action: model.TicketActionClose})
+	}()
+	require.Eventually(t, func() bool {
+		var waiting int64
+		err := ts.DB.WithContext(ctx).Raw(
+			`SELECT COUNT(*) FROM pg_stat_activity
+			 WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'UPDATE "tickets" SET %'`,
+		).Scan(&waiting).Error
+		return err == nil && waiting == 1
+	}, 3*time.Second, 20*time.Millisecond)
+	scheduler.Stop()
+	select {
+	case err := <-manual:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("取消自动关闭后，手动关闭仍未完成")
+	}
+	var closed model.Ticket
+	require.NoError(t, ts.DB.First(&closed, id).Error)
+	require.Equal(t, model.TicketStatusClosed, closed.Status)
+	var actions []string
+	require.NoError(t, ts.DB.Model(&model.TicketRecord{}).Where("ticket_id = ?", id).Pluck("action", &actions).Error)
+	require.Equal(t, []string{"close"}, actions)
+	require.NoError(t, ts.DB.Model(&model.AuditLog{}).Where("target_type = ? AND target_id = ? AND action IN ?", "ticket", id,
+		[]string{"ticket.auto_close", "ticket.close"}).Pluck("action", &actions).Error)
+	require.Equal(t, []string{"ticket.close"}, actions)
+	var count int64
+	require.NoError(t, ts.DB.Model(&model.Message{}).Where("related_id = ? AND type = ?", id, model.MessageTypeTicketClosed).Count(&count).Error)
+	require.EqualValues(t, 1, count)
+}
+
+func TestAPI_Ticket_WithdrawnRemainsTerminal(t *testing.T) {
+	ts := startAPITestServer(t)
+	defer ts.close()
+	ctx := t.Context()
+	id := ts.seedTicket(t, "withdrawn close", "fixture", "13800003037")
+	now := time.Now()
+	require.NoError(t, ts.DB.Model(&model.Ticket{}).Where("id = ?", id).Updates(map[string]any{
+		"created_at": now.Add(-8 * 24 * time.Hour), "deadline_at": now.Add(-time.Hour),
+	}).Error)
+	assertOK(t, ts.doReporter(t, http.MethodPost, fmt.Sprintf("/api/v1/portal/tickets/%d/withdraw", id), nil))
+	assertBadRequest(t, ts.doAuth(t, http.MethodPatch, fmt.Sprintf("/api/v1/admin/tickets/%d/status", id),
+		map[string]string{"action": "close"}))
+	service := ticketdomain.NewTicketService(ticketdomain.NewTicketRepo(ts.DB), audit.NewAuditService(audit.NewAuditRepo(ts.DB)),
+		runtime.NewGormTxManager(ts.DB), message.NewMessageService(message.NewMessageRepo(ts.DB)), nil, nil)
+	closed, err := service.AutoClose(ctx, now.Add(-7*24*time.Hour))
+	require.NoError(t, err)
+	require.Zero(t, closed)
+	notified, err := service.ScanOverdueTickets(ctx, now)
+	require.NoError(t, err)
+	require.Zero(t, notified)
+	var current model.Ticket
+	require.NoError(t, ts.DB.First(&current, id).Error)
+	require.Equal(t, model.TicketStatusWithdrawn, current.Status)
 }
 
 func TestAPI_Ticket_AdminInvalidAction(t *testing.T) {

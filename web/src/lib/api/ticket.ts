@@ -1,7 +1,10 @@
 import { apiFetch, apiFetchPage } from './client';
 import { PAGE_SIZE } from './constants';
 
-export interface Ticket { id: number; ticket_no: string; title: string; tags: string[]; status: number; submitter_name?: string; created_at: string; }
+export const TICKET_SOURCE_KNOWLEDGE_REVIEW = 3;
+export const TICKET_SOURCE_TURBO = 4;
+
+export interface Ticket { id: number; ticket_no: string; title: string; tags: string[]; status: number; source: number; submitter_name?: string; created_at: string; }
 export interface TicketDetail extends Ticket { description: string; contact_phone: string; contact_email: string; records?: TicketRecord[]; }
 export interface TicketRecord { id: number; action: string; content: string; created_at: string; }
 

@@ -3,6 +3,7 @@
 export interface JwtPayload {
   sub?: string;
   roles?: string[];
+  permissions?: string[] | null;
   exp?: number;
   iat?: number;
   [key: string]: unknown;

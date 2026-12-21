@@ -2,6 +2,7 @@
 package session
 
 import (
+	"cognik/internal/shared/pkg/identity"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -55,16 +56,45 @@ func NewChatHandler(svc *ChatService) *ChatHandler {
 	return &ChatHandler{svc: svc}
 }
 
+// SetFeedback 更新指定回复的反馈，0 表示撤销。
+func (h *ChatHandler) SetFeedback(c *gin.Context) {
+	threadID, ok := parseID(c, "id")
+	if !ok {
+		return
+	}
+	messageID, ok := parseID(c, "message_id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Feedback *int16 `json:"feedback" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		resp.Error(c, errcode.ErrParam, "请提供反馈值")
+		return
+	}
+	userID, _ := getCurrentUserID(c)
+	if err := h.svc.SetFeedback(c.Request.Context(), threadID, messageID, userID, *req.Feedback); err != nil {
+		handleServiceError(c, err)
+		return
+	}
+	resp.Success(c, nil)
+}
+
 // CreateThread 创建对话线程。
 // POST /api/v1/portal/threads
 func (h *ChatHandler) CreateThread(c *gin.Context) {
 	var req struct {
-		Title string `json:"title"`
+		LibraryID int64  `json:"library_id" binding:"min=0"`
+		Title     string `json:"title"`
 	}
-	_ = c.ShouldBindJSON(&req)
+	if c.Request.ContentLength != 0 && c.ShouldBindJSON(&req) != nil {
+		resp.Error(c, errcode.ErrParam, "无效的会话设置")
+		return
+	}
 
 	userID, _ := getCurrentUserID(c)
-	thread, err := h.svc.CreateThread(c.Request.Context(), userID, req.Title)
+	thread, err := h.svc.CreateThread(identity.WithLibrary(c.Request.Context(), req.LibraryID), userID, req.Title)
 	if err != nil {
 		handleServiceError(c, err)
 		return
@@ -82,6 +112,29 @@ func (h *ChatHandler) ListThreads(c *gin.Context) {
 		return
 	}
 	resp.Success(c, threads)
+}
+
+// ListToolCalls 返回当前会话的脱敏工具记录。
+func (h *ChatHandler) ListToolCalls(c *gin.Context) {
+	threadID, ok := parseID(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		AfterID int64 `form:"after_id"`
+		Limit   int   `form:"limit"`
+	}
+	if err := c.ShouldBindQuery(&req); err != nil {
+		resp.Error(c, errcode.ErrParam, "无效的分页参数")
+		return
+	}
+	userID, _ := getCurrentUserID(c)
+	page, err := h.svc.ListToolCalls(c.Request.Context(), threadID, userID, req.AfterID, req.Limit)
+	if err != nil {
+		handleServiceError(c, err)
+		return
+	}
+	resp.Success(c, page)
 }
 
 // GetThreadDetail 获取线程详情（含消息）。
@@ -138,7 +191,7 @@ func (h *ChatHandler) UpdateThread(c *gin.Context) {
 }
 
 // writeSSEEvent 将事件序列化为 SSE 帧：id: {seq}\ndata: {json}\n\n
-// id 字段供 SSE 标准 Last-Event-ID 重连。
+// id 字段对应当前回复的事件序号。
 func writeSSEEvent(w gin.ResponseWriter, evt StreamEvent) error {
 	data, err := json.Marshal(evt)
 	if err != nil {
@@ -164,7 +217,7 @@ func (h *ChatHandler) StreamChat(c *gin.Context) {
 	}
 	userID, _ := getCurrentUserID(c)
 
-	replay, ch, unsub, err := h.svc.StreamChat(c.Request.Context(), threadID, req.Question, userID)
+	replay, ch, unsub, err := h.svc.StreamChat(c.Request.Context(), threadID, req.Question, userID, c.GetString("authSessionID"))
 	if err != nil {
 		handleServiceError(c, err)
 		return
@@ -172,17 +225,30 @@ func (h *ChatHandler) StreamChat(c *gin.Context) {
 	writeStream(c, replay, ch, unsub)
 }
 
-// ResumeStream 续传进行中的生成（GET ?since=N）。
-// GET /api/v1/portal/threads/:id/stream?since=N
+// ResumeStream 恢复回复快照并续传之后的事件。
+// GET /api/v1/portal/threads/:id/stream?message_id=N
 func (h *ChatHandler) ResumeStream(c *gin.Context) {
 	threadID, ok := parseID(c, "id")
 	if !ok {
 		return
 	}
 	userID, _ := getCurrentUserID(c)
-	since, _ := strconv.Atoi(c.DefaultQuery("since", "0"))
+	messageID, err := strconv.ParseInt(c.DefaultQuery("message_id", "0"), 10, 64)
+	if err != nil || messageID < 0 {
+		resp.Error(c, errcode.ErrParam, "无效的 message_id")
+		return
+	}
+	var since *int
+	if raw, ok := c.GetQuery("since"); ok && messageID == 0 {
+		cursor, err := strconv.Atoi(raw)
+		if err != nil || cursor < 0 {
+			resp.Error(c, errcode.ErrParam, "无效的 since")
+			return
+		}
+		since = &cursor
+	}
 
-	replay, ch, unsub, err := h.svc.ResumeStream(c.Request.Context(), threadID, userID, since)
+	replay, ch, unsub, err := h.svc.ResumeStream(c.Request.Context(), threadID, userID, messageID, since)
 	if err != nil {
 		handleServiceError(c, err)
 		return
@@ -207,7 +273,9 @@ func (h *ChatHandler) CancelGeneration(c *gin.Context) {
 
 // writeStream 将历史回放 + 实时事件写入 SSE 客户端。
 func writeStream(c *gin.Context, replay []StreamEvent, ch <-chan StreamEvent, unsub func()) {
-	defer unsub()
+	if unsub != nil {
+		defer unsub()
+	}
 
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
@@ -216,15 +284,27 @@ func writeStream(c *gin.Context, replay []StreamEvent, ch <-chan StreamEvent, un
 	}
 
 	c.Header("Content-Type", "text/event-stream")
-	c.Header("Cache-Control", "no-cache")
+	// 禁止中间层压缩或转换 SSE，确保每帧随 Flush 立即送达浏览器。
+	c.Header("Cache-Control", "no-cache, no-transform")
 	c.Header("Connection", "keep-alive")
 	c.Header("X-Accel-Buffering", "no")
 	c.Status(http.StatusOK)
 
+	var replyID int64
+	cursor := -1
 	for _, evt := range replay {
-		_ = writeSSEEvent(c.Writer, evt)
+		if evt.Type == "snapshot" {
+			replyID = evt.MessageID
+		}
+		if err := writeSSEEvent(c.Writer, evt); err != nil {
+			return
+		}
+		cursor = evt.Seq
 	}
 	flusher.Flush()
+	if ch == nil {
+		return
+	}
 
 	rc := http.NewResponseController(c.Writer)
 	heartbeat := time.NewTicker(5 * time.Second)
@@ -234,14 +314,22 @@ func writeStream(c *gin.Context, replay []StreamEvent, ch <-chan StreamEvent, un
 		case <-c.Request.Context().Done():
 			return
 		case <-heartbeat.C:
-			fmt.Fprintf(c.Writer, ": heartbeat\n\n")
+			if _, err := fmt.Fprintf(c.Writer, ": heartbeat\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 			rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
 		case evt, ok := <-ch:
 			if !ok {
 				return
 			}
-			_ = writeSSEEvent(c.Writer, evt)
+			if replyID > 0 && (evt.MessageID != replyID || evt.Seq <= cursor) {
+				continue
+			}
+			if err := writeSSEEvent(c.Writer, evt); err != nil {
+				return
+			}
+			cursor = evt.Seq
 			flusher.Flush()
 			rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
 		}

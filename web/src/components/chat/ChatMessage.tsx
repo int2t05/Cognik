@@ -3,9 +3,10 @@
 // switch(part.type) 分发到对应 part 组件。
 // t 作为 prop 传入：locale 切换时 t 引用变化，触发 memo 重渲染（否则中文文案不刷新）。
 
-import { memo } from 'react';
-import { Bot, User, AlertCircle } from 'lucide-react';
-import type { ChatMessage as ChatMessageType } from '@/lib/types';
+import { memo, useState } from 'react';
+import { Bot, User, AlertCircle, ThumbsUp, ThumbsDown } from 'lucide-react';
+import type { ChatMessage as ChatMessageType, Feedback } from '@/lib/types';
+import { IconButton } from '@/components/ui/icon-button';
 import { TextPart } from './parts/TextPart';
 import { ReasoningPart } from './parts/ReasoningPart';
 import { ToolCallPart } from './parts/ToolCallPart';
@@ -19,12 +20,24 @@ interface Props {
   isStreaming?: boolean;
   /** 翻译函数；locale 切换时引用变化，驱动 memo 重渲染 */
   t: Translator;
+  onFeedback: (messageId: number, feedback: Feedback) => Promise<void>;
 }
 
-function ChatMessageBase({ message, isStreaming = false, t }: Props) {
+function ChatMessageBase({ message, isStreaming = false, t, onFeedback }: Props) {
+  const [savingFeedback, setSavingFeedback] = useState(false);
   const isUser = message.role === 'user';
   const isError = message.status === 'error';
   const isCancelled = message.status === 'cancelled';
+  const canRate = !isUser && message.status === 'done' && message.messageId != null;
+  const rate = async (feedback: Feedback) => {
+    if (message.messageId == null) return;
+    setSavingFeedback(true);
+    try {
+      await onFeedback(message.messageId, message.feedback === feedback ? 0 : feedback);
+    } finally {
+      setSavingFeedback(false);
+    }
+  };
 
   return (
     <div className={`flex gap-3 mb-5 ${isUser ? 'justify-end' : 'justify-start'}`}>
@@ -85,6 +98,18 @@ function ChatMessageBase({ message, isStreaming = false, t }: Props) {
             {t('chat.stopped')}
           </div>
         )}
+        {canRate && (
+          <div className="mt-2 flex gap-1">
+            <IconButton size="icon-sm" label={t('chat.helpful')} aria-pressed={message.feedback === 1}
+              disabled={savingFeedback} className="aria-pressed:text-[var(--color-accent)]" onClick={() => rate(1)}>
+              <ThumbsUp size={14} />
+            </IconButton>
+            <IconButton size="icon-sm" label={t('chat.unhelpful')} aria-pressed={message.feedback === 2}
+              disabled={savingFeedback} className="aria-pressed:text-[var(--color-accent)]" onClick={() => rate(2)}>
+              <ThumbsDown size={14} />
+            </IconButton>
+          </div>
+        )}
       </div>
 
       {isUser && (
@@ -96,6 +121,4 @@ function ChatMessageBase({ message, isStreaming = false, t }: Props) {
   );
 }
 
-export const ChatMessage = memo(ChatMessageBase, (prev, next) =>
-  prev.message === next.message && prev.isStreaming === next.isStreaming && prev.t === next.t
-);
+export const ChatMessage = memo(ChatMessageBase);

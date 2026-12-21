@@ -33,8 +33,8 @@ func NewTavilyClient(apiKey string) *TavilyClient {
 func (c *TavilyClient) Name() string { return "tavily" }
 
 type tavilyRequest struct {
-	Query         string `json:"query"`
-	MaxResults    int    `json:"max_results"`
+	Query      string `json:"query"`
+	MaxResults int    `json:"max_results"`
 }
 
 type tavilyResponse struct {
@@ -45,9 +45,11 @@ type tavilyResponse struct {
 	} `json:"results"`
 }
 
-// Search POST /search { query, max_results, include_answer }。
+// Search 向 Tavily 传递搜索词和结果数量上限。
 func (c *TavilyClient) Search(ctx context.Context, query string, maxResults int) ([]WebSearchResult, error) {
 	reqBody, _ := json.Marshal(tavilyRequest{
+		Query:      query,
+		MaxResults: maxResults,
 	})
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/search", bytes.NewReader(reqBody))
@@ -75,7 +77,7 @@ func (c *TavilyClient) Search(ctx context.Context, query string, maxResults int)
 	var results []WebSearchResult
 	for _, r := range tavResp.Results {
 		results = append(results, WebSearchResult{
-			Title: r.Title, URL: r.URL, Engine: "tavily",
+			Title: r.Title, URL: r.URL, Engine: "tavily", Locator: r.Content,
 		})
 	}
 	return results, nil

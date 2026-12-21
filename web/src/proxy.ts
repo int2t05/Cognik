@@ -2,7 +2,7 @@
 
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
-import { ADMIN_ROLES } from '@/lib/roles';
+import { canAccessAdminRoute } from '@/lib/roles';
 import { decodeJwtPayload, isTokenExpired } from '@/lib/auth';
 
 const PUBLIC_PATHS = ['/login'];
@@ -26,7 +26,7 @@ async function refreshAccessToken(refreshToken: string, requestUrl: string): Pro
 
 export default async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
-  const accessToken = request.cookies.get('access_token')?.value;
+  let accessToken = request.cookies.get('access_token')?.value;
   const refreshToken = request.cookies.get('refresh_token')?.value;
 
   if (PUBLIC_PATHS.includes(pathname)) {
@@ -40,35 +40,28 @@ export default async function proxy(request: NextRequest) {
     return NextResponse.next();
   }
 
-  if (!accessToken) {
-    return NextResponse.redirect(new URL('/login', request.url));
-  }
-
-  // Token 过期 → 尝试 refresh 自动续期
-  if (isTokenExpired(accessToken)) {
-    if (refreshToken) {
-      const newToken = await refreshAccessToken(refreshToken, request.url);
-      if (newToken) {
-        const response = NextResponse.next();
-        response.cookies.set('access_token', newToken, { path: '/', httpOnly: false, sameSite: 'lax' });
-        return response;
-      }
+  let renewed = false;
+  if (!accessToken || isTokenExpired(accessToken)) {
+    accessToken = refreshToken ? (await refreshAccessToken(refreshToken, request.url) ?? undefined) : undefined;
+    if (!accessToken) {
+      const response = NextResponse.redirect(new URL('/login', request.url));
+      response.cookies.delete('access_token');
+      response.cookies.delete('refresh_token');
+      return response;
     }
-    const response = NextResponse.redirect(new URL('/login', request.url));
-    response.cookies.delete('access_token');
-    response.cookies.delete('refresh_token');
-    return response;
+    renewed = true;
   }
 
-  // RBAC
-  if (pathname.startsWith(ADMIN_PATH)) {
-    const payload = decodeJwtPayload(accessToken);
-    if (!payload?.roles?.some((r) => ADMIN_ROLES.includes(r))) {
-      return NextResponse.redirect(new URL('/portal/chat', request.url));
-    }
+  const permissions = decodeJwtPayload(accessToken)?.permissions;
+  const isAdminPath = pathname === ADMIN_PATH || pathname.startsWith(`${ADMIN_PATH}/`);
+  const permissionCodes = Array.isArray(permissions) ? permissions.filter(code => typeof code === 'string') : [];
+  const adminDenied = isAdminPath && !canAccessAdminRoute(pathname, permissionCodes);
+  const response = adminDenied ? NextResponse.redirect(new URL('/portal/chat', request.url)) : NextResponse.next();
+  if (renewed) {
+    response.cookies.set('access_token', accessToken, { path: '/', sameSite: 'lax', secure: request.nextUrl.protocol === 'https:' });
   }
 
-  return NextResponse.next();
+  return response;
 }
 
 export const config = {

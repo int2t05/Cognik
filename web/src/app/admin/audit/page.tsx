@@ -2,7 +2,7 @@
 import useSWR from 'swr';
 import { useState } from 'react';
 import { useTranslations, useLocale } from 'next-intl';
-import { getAuditLogs, batchDeleteAuditLogs } from '@/lib/api/audit';
+import { getAuditLogs, batchDeleteAuditLogs, type AuditLogItem } from '@/lib/api/audit';
 import { useBatchSelection } from '@/hooks/useBatchSelection';
 import { PageTitle } from '@/components/shared/PageTitle';
 import { DataTable } from '@/components/ui/data-table';
@@ -28,6 +28,24 @@ const AUDIT_TYPE_KEYS: Record<string, string> = {
   llm_config: 'audit.typeLlm',
 };
 
+const CONFIG_ACTION_KEYS: Record<string, string> = {
+  'config.update.requested': 'audit.configUpdateRequested',
+  'config.update.applied': 'audit.configUpdateApplied',
+  'config.update.failed': 'audit.configUpdateFailed',
+};
+
+/** 仅展示配置审计详情中的配置项名称。 */
+function configSetting(item: AuditLogItem): string | undefined {
+  try {
+    const detail: unknown = JSON.parse(item.detail);
+    if (detail && typeof detail === 'object' && 'key' in detail && typeof detail.key === 'string') {
+      return detail.key;
+    }
+  } catch {
+    return;
+  }
+}
+
 export default function AuditLogPage() {
   const t = useTranslations();
   const locale = useLocale();
@@ -50,7 +68,6 @@ export default function AuditLogPage() {
     ...Object.keys(AUDIT_TYPE_KEYS).map((value) => ({ value, label: typeLabel(value) })),
   ];
 
-  const isEmpty = !error && data?.items?.length === 0;
   const hasFilters = targetType !== '' || keyword !== '';
   const clearFilters = () => { setTargetType(''); setKeyword(''); setPage(1); };
 
@@ -69,8 +86,28 @@ export default function AuditLogPage() {
           <DataTable
             columns={[
               { id: '_check', meta: { width: '40px' }, header: () => <BatchSelectHeader items={items} selectedIds={batch.selectedIds} onToggleSelect={batch.toggleSelect} onSelectAll={batch.selectAll} />, cell: ({ row }) => <BatchSelectRow row={row.original} selectedIds={batch.selectedIds} onToggleSelect={batch.toggleSelect} /> },
-              { accessorKey: 'operator_name', meta: { width: '88px' }, header: t('audit.colOperator') },
-              { accessorKey: 'action', meta: { width: '100px' }, header: t('common.actions'), cell: ({ row }) => <span className="text-caption">{row.original.action}</span> },
+              {
+                accessorKey: 'operator_name',
+                meta: { width: '88px' },
+                header: t('audit.colOperator'),
+                cell: ({ row }) => row.original.operator_name || `#${row.original.operator_id}`,
+              },
+              {
+                accessorKey: 'action',
+                meta: { width: '240px' },
+                header: t('common.actions'),
+                cell: ({ row }) => {
+                  const item = row.original;
+                  const label = CONFIG_ACTION_KEYS[item.action];
+                  const setting = label ? configSetting(item) : undefined;
+                  return (
+                    <div className="text-caption">
+                      <div>{label ? t(label) : item.action}</div>
+                      {setting && <div className="break-all text-[var(--color-text-muted-48)]">{setting}</div>}
+                    </div>
+                  );
+                },
+              },
               { accessorKey: 'target_type', meta: { width: '96px' }, header: () => <TableFilterHeader label={t('audit.colTargetType')} value={targetType} options={typeOptions} onChange={(v) => { setTargetType(v); setPage(1); }} />, cell: ({ row }) => <span className="text-caption">{typeLabel(row.original.target_type)}</span> },
               { accessorKey: 'ip_address', meta: { width: '120px' }, header: t('audit.colIp') },
               { accessorKey: 'created_at', meta: { width: '120px' }, header: t('audit.colTime'), cell: ({ row }) => formatDate(row.original.created_at, locale) },

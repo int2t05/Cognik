@@ -19,21 +19,21 @@ func RequirePermission(permissions ...string) gin.HandlerFunc {
 	}
 
 	return func(c *gin.Context) {
-		val, exists := c.Get("currentUser")
+		val, exists := c.Get("permissions")
 		if !exists {
 			response.Error(c, errcode.ErrAuth, "未登录")
 			c.Abort()
 			return
 		}
 
-		currentUser, ok := val.(CurrentUser)
+		current, ok := val.([]string)
 		if !ok {
 			response.Error(c, errcode.ErrUnknown, "用户信息类型错误")
 			c.Abort()
 			return
 		}
 
-		if !hasAnyPermission(currentUser.Permissions, permissions) {
+		if !hasAnyPermission(current, permissions) {
 			response.Error(c, errcode.ErrForbidden, "无权限执行此操作")
 			c.Abort()
 			return

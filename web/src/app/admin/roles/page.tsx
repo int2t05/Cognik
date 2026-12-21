@@ -141,7 +141,7 @@ export default function RoleManagePage() {
           <DialogHeader>
             <DialogTitle>{editId ? t('role.editTitle') : t('role.newRole')}</DialogTitle>
           </DialogHeader>
-          <Field label={t('role.fieldName')}><Input value={name} onChange={(e) => setName(e.target.value)} /></Field>
+          <Field label={t('role.fieldName')} required><Input value={name} onChange={(e) => setName(e.target.value)} /></Field>
           <Field label={t('role.fieldDesc')}><Input value={desc} onChange={(e) => setDesc(e.target.value)} /></Field>
           <Field label={t('role.fieldPerms')}>
             <div className="flex flex-wrap gap-1.5">

@@ -3,28 +3,21 @@
 -- 仅加载系统运行所需的最少静态数据。动态数据（知识库、知识文章、
 -- 工单、处理记录、站内消息）在运行时通过 API/UI 人工创建。
 -- LLM/Embedding/系统配置均从 .env 读取，不入库。
--- 可重复执行：先 DELETE 再 INSERT。
+-- 仅用于初始化空的用户、角色和菜单表。
 --
 -- 手动加载方式：
 --   docker compose exec -T postgres psql -U cognik -d cognik < server/migrations/seed_essential.sql
 
 BEGIN;
 
--- 清理已有数据（按外键依赖逆序）
-DELETE FROM messages;
-DELETE FROM audit_logs;
-DELETE FROM chat_messages;
-DELETE FROM chat_sessions;
-DELETE FROM ticket_records;
-DELETE FROM tickets;
-DELETE FROM knowledge_chunks;
-DELETE FROM knowledge_articles;
-DELETE FROM knowledge_bases;
-DELETE FROM role_menus;
-DELETE FROM user_roles;
-DELETE FROM menus;
-DELETE FROM users;
-DELETE FROM roles;
+-- 拒绝覆盖已有账户与权限，保留所有业务数据。
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM roles) OR EXISTS (SELECT 1 FROM users) OR EXISTS (SELECT 1 FROM menus) THEN
+        RAISE EXCEPTION '种子数据仅可加载到空的账户、角色和菜单表';
+    END IF;
+END
+$$;
 
 -- =============================================================================
 -- 角色与权限

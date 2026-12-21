@@ -1,9 +1,9 @@
-/** useAccountSwitcher 历史登录会话管理，登录自动保存账号，7 天过期。 */
+/** useAccountSwitcher 历史登录会话管理，用刷新令牌恢复已保存的登录。 */
 'use client';
 
 import { useCallback, useEffect, useSyncExternalStore } from 'react';
-import { useAuth, type Menu } from './useAuth';
-import { getUnreadCount } from '@/lib/api/message';
+import { useAuth } from './useAuth';
+import { refreshSession, revokeSession } from '@/lib/api/auth';
 import { STORAGE_KEY, MAX_ACCOUNTS, EXPIRE_MS, type SavedAccount } from '@/lib/account-store';
 
 const ACCOUNTS_EVENT = 'cognik-accounts-change';
@@ -56,7 +56,7 @@ function getAccountsServerSnapshot(): SavedAccount[] {
 
 /** 保存当前登录会话到历史列表（去重、7 天过期自动清除）。 */
 export function useAccountSwitcher() {
-  const { user, token, refreshToken, roles, permissions, menus, login, logout } = useAuth();
+  const { user, refreshToken, login, clearSession } = useAuth();
   const accounts = useSyncExternalStore(subscribeAccounts, getAccountsSnapshot, getAccountsServerSnapshot);
 
   // 清理过期账号（在 effect 中写 localStorage，不在 render 中产生副作用）
@@ -68,26 +68,6 @@ export function useAccountSwitcher() {
     }
   }, [accounts]);
 
-  const saveCurrent = useCallback(() => {
-    if (!user || !token) return;
-    const all = loadAccounts();
-    const now = Date.now();
-    // 剔除旧记录 + 过期记录
-    const filtered = all.filter((a) => a.username !== user.username && now - a.savedAt < EXPIRE_MS);
-    filtered.unshift({
-      username: user.username,
-      realName: user.real_name,
-      token,
-      refreshToken: refreshToken || '',
-      roles,
-      permissions,
-      menus,
-      savedAt: now,
-    });
-    saveAccounts(filtered);
-    window.dispatchEvent(new Event(ACCOUNTS_EVENT));
-  }, [user, token, refreshToken, roles, permissions, menus]);
-
   /** 删除单条记录并立即刷新列表。 */
   const removeAccount = useCallback((username: string) => {
     const all = loadAccounts().filter((a) => a.username !== username);
@@ -95,37 +75,37 @@ export function useAccountSwitcher() {
     window.dispatchEvent(new Event(ACCOUNTS_EVENT));
   }, []);
 
-  /** 直接切换到已保存的会话（免密登录）。切换后立即验证 token，冻结账号自动登出。 */
+  /** 先恢复选中的会话，再切换界面。网络错误保留当前会话。 */
   const switchTo = useCallback(
     async (account: SavedAccount) => {
-      const now = Date.now();
-      if (now - account.savedAt > EXPIRE_MS) {
-        logout();
+      if (!account.refreshToken || Date.now() - account.savedAt > EXPIRE_MS) {
+        removeAccount(account.username);
         return false;
       }
-      login(account.token, account.refreshToken, {
-        id: 0,
-        username: account.username,
-        real_name: account.realName,
-        phone: '',
-        email: '',
-      }, account.roles, account.permissions, account.menus as Menu[]);
-      // 立即验证 token——账号可能已被冻结，后台返回 10001 触发自动登出
       try {
-        await getUnreadCount(account.token);
+        const next = await refreshSession(account.refreshToken);
+        login(next.access_token, next.refresh_token, next.user, next.roles, next.permissions, next.menus);
       } catch (err: unknown) {
         const code = (err as { code?: number })?.code;
-        if (code === 10001) {
-          logout();
-          removeAccount(account.username);
-          return false;
-        }
-        /* 网络错误不处理，让后续 API 调用触发 */
+        if (code !== 10001 && code !== 10002) throw err;
+        removeAccount(account.username);
+        return false;
       }
       return true;
     },
-    [login, logout, removeAccount],
+    [login, removeAccount],
   );
 
-  return { accounts, saveCurrent, switchTo, removeAccount, logout };
+  /** 清理已在服务端失效的当前账号及本地记录。 */
+  const forgetCurrent = useCallback(() => {
+    if (user) removeAccount(user.username);
+    clearSession();
+  }, [clearSession, removeAccount, user]);
+
+  const logout = useCallback(async () => {
+    if (refreshToken) await revokeSession(refreshToken);
+    forgetCurrent();
+  }, [forgetCurrent, refreshToken]);
+
+  return { accounts, switchTo, removeAccount, addAccount: clearSession, forgetCurrent, logout };
 }

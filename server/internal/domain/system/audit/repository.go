@@ -98,7 +98,7 @@ func (r *AuditRepo) List(ctx context.Context, f AuditFilter) ([]AuditLogRow, int
 
 	var rows []AuditLogRow
 	offset := (f.Page - 1) * f.PageSize
-	if err := query.Offset(offset).Limit(f.PageSize).Order("audit_logs.created_at DESC").Scan(&rows).Error; err != nil {
+	if err := query.Offset(offset).Limit(f.PageSize).Order("audit_logs.created_at DESC, audit_logs.id DESC").Scan(&rows).Error; err != nil {
 		return nil, 0, err
 	}
 	return rows, total, nil

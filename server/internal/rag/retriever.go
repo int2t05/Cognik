@@ -21,6 +21,15 @@ func NewVectorRetriever(embedder *Embedder, store adapter.VectorStore) *VectorRe
 	return &VectorRetriever{embedder: embedder, store: store}
 }
 
+// Enabled 在发起并行查询前检查在线配置，避免纯文本查询等待向量结果。
+func (r *VectorRetriever) Enabled() bool {
+	if r == nil || r.store == nil || r.embedder == nil {
+		return false
+	}
+	backend := r.embedder.client.Load()
+	return backend != nil && backend.client != nil && !backend.textOnly
+}
+
 // Retrieve 执行向量检索。r 或 store 为 nil 时降级返回空结果，不阻塞管道。
 func (r *VectorRetriever) Retrieve(ctx context.Context, query string, kbID int64, topK int) ([]RetrievalResult, error) {
 	return r.RetrieveFiltered(ctx, query, kbID, topK, MetaFilter{})
@@ -35,7 +44,15 @@ func (r *VectorRetriever) RetrieveFiltered(ctx context.Context, query string, kb
 		return nil, fmt.Errorf("embedder 未初始化")
 	}
 
-	vectors, _, err := r.embedder.Embed(ctx, []string{query}, "")
+	backend := r.embedder.client.Load()
+	var model string
+	if backend != nil {
+		if backend.textOnly {
+			return nil, nil
+		}
+		model = backend.defaultModel
+	}
+	vectors, _, err := r.embedder.embed(ctx, backend, []string{query}, model)
 	if err != nil {
 		return nil, fmt.Errorf("查询向量化失败: %w", err)
 	}
@@ -43,7 +60,9 @@ func (r *VectorRetriever) RetrieveFiltered(ctx context.Context, query string, kb
 		return nil, fmt.Errorf("查询向量化返回空结果")
 	}
 
-	results, err := r.store.CosineSearchFiltered(ctx, kbID, vectors[0], topK, filter.ArticleType, filter.Tags)
+	results, err := r.store.CosineSearchFiltered(ctx, kbID, vectors[0], topK, adapter.VectorSearchFilter{
+		EmbeddingModel: model, ArticleType: filter.ArticleType, Tags: filter.Tags,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("pgvector 检索失败: %w", err)
 	}
@@ -51,13 +70,13 @@ func (r *VectorRetriever) RetrieveFiltered(ctx context.Context, query string, kb
 	retrievalResults := make([]RetrievalResult, len(results))
 	for i, rr := range results {
 		retrievalResults[i] = RetrievalResult{
-			ChunkID:        rr.ChunkID,
-			ArticleID:      rr.ArticleID,
-			Content:        rr.Content,
-			Score:          rr.Score,
-			RawCosineScore: rr.Score, // 向量检索的 Score 即 1 - cosine_distance ∈ [0,1]
-			Source:         "vector",
-			ChunkIndex:     rr.ChunkIndex,
+			ChunkID:    rr.ChunkID,
+			ArticleID:  rr.ArticleID,
+			Content:    rr.Content,
+			Score:      rr.Score,
+			Source:     "vector",
+			ChunkIndex: rr.ChunkIndex,
+			FullBody:   rr.FullBody,
 		}
 	}
 	return retrievalResults, nil

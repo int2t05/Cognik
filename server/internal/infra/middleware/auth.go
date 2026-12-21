@@ -3,27 +3,27 @@ package middleware
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"strings"
 
-	"cognik/internal/infra/cache"
+	"cognik/internal/shared/model"
 	"cognik/internal/shared/pkg/errcode"
+	"cognik/internal/shared/pkg/identity"
 	"cognik/internal/shared/pkg/jwt"
 	"cognik/internal/shared/pkg/response"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
-// CurrentUser JWT 解析后的用户信息，写入 Gin context 供下游使用。
-type CurrentUser struct {
-	UserID      int64    `json:"user_id"`
-	Username    string   `json:"username"`
-	Roles       []string `json:"roles"`
-	Permissions []string `json:"permissions"`
+// AccessReader 提供账号状态与当前权限的数据库快照。
+type AccessReader interface {
+	GetAccess(context.Context, int64, string) (int16, []string, error)
 }
 
 // JWTAuth 返回 JWT 认证中间件。
-// userCache 校验用户状态（冻结/存在性），测试环境传 nil 跳过。
-func JWTAuth(userCache *cache.UserStatusCache, secret string) gin.HandlerFunc {
+func JWTAuth(access AccessReader, secret string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if secret == "" {
 			abortWithError(c, errcode.ErrUnknown, "JWT 密钥未配置")
@@ -53,31 +53,28 @@ func JWTAuth(userCache *cache.UserStatusCache, secret string) gin.HandlerFunc {
 			return
 		}
 
-		// 校验用户状态，优先缓存未命中回退 DB
-		if userCache != nil {
-			status, err := userCache.GetStatus(context.Background(), claims.UserID)
-			if err != nil {
-				abortWithError(c, errcode.ErrAuth, "用户不存在或已被删除")
-				return
-			}
-			if status == 2 {
-				abortWithError(c, errcode.ErrAuth, "账号已被冻结")
-				return
-			}
+		if access == nil {
+			abortWithError(c, errcode.ErrUnknown, "账号服务暂不可用")
+			return
 		}
-
-		permissions := claims.Permissions
-		if permissions == nil {
-			permissions = []string{}
+		status, permissions, err := access.GetAccess(c.Request.Context(), claims.UserID, claims.SessionID)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			abortWithError(c, errcode.ErrAuth, "登录会话已失效")
+			return
 		}
-
-		c.Set("currentUser", CurrentUser{
-			UserID:      claims.UserID,
-			Username:    claims.Username,
-			Roles:       claims.Roles,
-			Permissions: permissions,
-		})
+		if err != nil {
+			slog.Error("读取账号访问状态失败", "user_id", claims.UserID, "error", err)
+			abortWithError(c, errcode.ErrUnknown, "账号服务暂不可用")
+			return
+		}
+		if status != model.StatusActive {
+			abortWithError(c, errcode.ErrAuth, "账号不可用")
+			return
+		}
+		c.Set("permissions", permissions)
 		c.Set("userID", claims.UserID)
+		c.Request = c.Request.WithContext(identity.WithUserID(c.Request.Context(), claims.UserID))
+		c.Set("authSessionID", claims.SessionID)
 
 		c.Next()
 	}

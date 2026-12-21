@@ -5,10 +5,16 @@ package llm_test
 import (
 	"context"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"time"
 
 	"cognik/internal/agent/llm"
+
+	"github.com/stretchr/testify/require"
 )
 
 // 仿 OpenAI Chat Completion 流式响应——content 流 + reasoning + tool_calls 跨多块拼 Arguments。
@@ -69,6 +75,131 @@ func TestSSEStreamConcat(t *testing.T) {
 	if want := `{"action":"search"}`; tc.Function.Arguments != want {
 		t.Errorf("arguments = %q, want %q", tc.Function.Arguments, want)
 	}
+}
+
+// 正常结束需要标记，或兼容网关的正常结束原因加干净 EOF。
+func TestSSEStreamTermination(t *testing.T) {
+	const delta = "data: {\"choices\":[{\"delta\":{\"content\":\"片段\"}}]}\n\n"
+	for _, test := range []struct {
+		name    string
+		tail    string
+		readErr error
+		want    error
+		message string
+	}{
+		{name: "结束标记", tail: "data: [DONE]\n\n", want: io.EOF},
+		{name: "兼容网关结束原因", tail: "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n", want: io.EOF},
+		{name: "直接断开", want: io.ErrUnexpectedEOF},
+		{name: "收到结束原因后连接读取失败", tail: "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n", readErr: io.ErrUnexpectedEOF, want: io.ErrUnexpectedEOF},
+		{name: "生成失败", tail: "data: {\"error\":{\"message\":\"provider error\"}}\n\n", message: "流式生成错误"},
+		{name: "输出截断", tail: "data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n", message: "长度限制"},
+		{name: "损坏的增量", tail: "data: {\"choices\":\n\ndata: [DONE]\n\n", message: "无效的流式数据"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var body io.Reader = strings.NewReader(delta + test.tail)
+			if test.readErr != nil {
+				body = io.MultiReader(body, iotest.ErrReader(test.readErr))
+			}
+			reader := llm.NewSSEStreamReader(t.Context(), io.NopCloser(body))
+			defer reader.Close()
+			msg, err := reader.Recv()
+			require.NoError(t, err)
+			require.Equal(t, "片段", msg.Content)
+			for err == nil {
+				_, err = reader.Recv()
+			}
+			if test.want != nil {
+				require.ErrorIs(t, err, test.want)
+			} else {
+				require.ErrorContains(t, err, test.message)
+			}
+		})
+	}
+}
+
+// 网关保留连接时，结束标记仍立即结束读取。
+func TestSSEStreamDoneDoesNotWaitForConnectionClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	body, provider := io.Pipe()
+	defer provider.Close()
+	reader := llm.NewSSEStreamReader(ctx, body)
+	defer reader.Close()
+	_, err := io.WriteString(provider, "data: [DONE]\n\n")
+	require.NoError(t, err)
+	_, err = reader.Recv()
+	require.ErrorIs(t, err, io.EOF)
+}
+
+// 非流式请求也应拒绝因长度限制截断的内容。
+func TestGenerateRejectsTruncatedResponse(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"片段"},"finish_reason":"length"}],"usage":{"prompt_tokens":20,"completion_tokens":5,"prompt_cache_hit_tokens":12}}`)
+	}))
+	defer provider.Close()
+	model := llm.NewChatModel(llm.ChatModelConfig{BaseURL: provider.URL, Model: "fixture"})
+	var reported []*llm.TokenUsage
+	ctx := llm.WithUsageRecorder(t.Context(), func(_ context.Context, usage *llm.TokenUsage) {
+		reported = append(reported, usage)
+	})
+	msg, err := model.Generate(ctx, []*llm.Message{llm.UserMessage("查询")})
+	require.ErrorContains(t, err, "长度限制")
+	require.Nil(t, msg)
+	cached := int64(12)
+	require.Equal(t, []*llm.TokenUsage{{InputTokens: 20, OutputTokens: 5, CachedInputTokens: &cached}}, reported)
+}
+
+// 缓存明细异常或缺失时仍保留总用量，零命中是已报告的结果。
+func TestStreamUsageCacheBreakdown(t *testing.T) {
+	zero, hits := int64(0), int64(12)
+	for _, test := range []struct {
+		name        string
+		cacheFields string
+		want        *int64
+	}{
+		{"字段缺失", "", nil},
+		{"明确零命中", `,"prompt_tokens_details":{"cached_tokens":0}`, &zero},
+		{"两种字段一致", `,"prompt_tokens_details":{"cached_tokens":12},"prompt_cache_hit_tokens":12`, &hits},
+		{"两种字段冲突", `,"prompt_tokens_details":{"cached_tokens":12},"prompt_cache_hit_tokens":14`, nil},
+		{"命中超出输入", `,"prompt_cache_hit_tokens":21`, nil},
+		{"类型无效", `,"prompt_tokens_details":{"cached_tokens":"12"}`, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var reported []*llm.TokenUsage
+			ctx := llm.WithUsageRecorder(t.Context(), func(_ context.Context, usage *llm.TokenUsage) {
+				reported = append(reported, usage)
+			})
+			sse := `data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5` + test.cacheFields + "}}\n\ndata: [DONE]\n\n"
+			reader := llm.NewSSEStreamReader(ctx, io.NopCloser(strings.NewReader(sse)))
+			defer reader.Close()
+			_, err := reader.Recv()
+			require.ErrorIs(t, err, io.EOF)
+			require.Equal(t, []*llm.TokenUsage{{InputTokens: 20, OutputTokens: 5, CachedInputTokens: test.want}}, reported)
+		})
+	}
+}
+
+// 模型达到长度上限后仍可能发送用量，终止帧的增量不得进入回复。
+func TestTruncatedStreamKeepsFinalUsage(t *testing.T) {
+	var reported []*llm.TokenUsage
+	ctx := llm.WithUsageRecorder(t.Context(), func(_ context.Context, usage *llm.TokenUsage) {
+		reported = append(reported, usage)
+	})
+	sse := `data: {"choices":[{"delta":{"content":"被截断的增量"},"finish_reason":"length"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5,"prompt_cache_hit_tokens":12}}
+
+data: [DONE]
+
+`
+	reader := llm.NewSSEStreamReader(ctx, io.NopCloser(strings.NewReader(sse)))
+	defer reader.Close()
+	msg, err := reader.Recv()
+	require.ErrorContains(t, err, "长度限制")
+	require.Nil(t, msg)
+	cached := int64(12)
+	require.Equal(t, []*llm.TokenUsage{{InputTokens: 20, OutputTokens: 5, CachedInputTokens: &cached}}, reported)
 }
 
 // TestToOpenAIToolsPreservesDesc 验证工具描述原样进入 tools 字段（透明注入）。

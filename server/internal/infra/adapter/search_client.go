@@ -1,7 +1,7 @@
 // 搜索后端抽象与降级链。
 //
 // SearchChain 按优先级尝试后端，首个成功则返回：
-// Exa（首选，语义搜索）→ Tavily（降级，Agent 优化型）→ DuckDuckGo（本地兜底，零配置）。
+// Exa（首选，语义搜索）→ Tavily（降级，Agent 优化型）→ DuckDuckGo（联网兜底，零配置）。
 // DuckDuckGo 无需 API Key，解析 html.duckduckgo.com HTML。
 package adapter
 
@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -18,6 +19,8 @@ import (
 
 // WebSearchResult 搜索结果项（统一格式，屏蔽各后端差异）。
 type WebSearchResult struct {
+	// Locator 仅供抓取后定位原文，不能当作证据或返回给问答模型。
+	Locator string `json:"-"`
 	Title   string `json:"title"`
 	URL     string `json:"url"`
 	Engine  string `json:"engine,omitempty"` // 来源引擎/后端
@@ -34,30 +37,57 @@ type SearchChain struct {
 	backends []SearchClient
 }
 
-// NewSearchChain 创建降级链（backends 顺序即优先级，末尾应为本地兜底）。
+// NewSearchChain 创建降级链（backends 顺序即优先级，末尾为备用搜索服务）。
 func NewSearchChain(backends []SearchClient) *SearchChain {
 	return &SearchChain{backends: backends}
 }
 
 // Search 按降级链尝试搜索，首个成功则返回；全部失败返回最后一个错误。
 func (c *SearchChain) Search(ctx context.Context, query string, maxResults int) ([]WebSearchResult, error) {
+	results, _, err := c.SearchWithRemaining(ctx, query, maxResults)
+	return results, err
+}
+
+// SearchWithRemaining 返回未尝试的后端，供正文取证不足时换源。共享链保持只读。
+func (c *SearchChain) SearchWithRemaining(ctx context.Context, query string, maxResults int) ([]WebSearchResult, *SearchChain, error) {
 	if len(c.backends) == 0 {
-		return nil, fmt.Errorf("搜索降级链为空，无可用后端")
+		return nil, nil, fmt.Errorf("搜索降级链为空，无可用后端")
 	}
 	var lastErr error
-	for _, backend := range c.backends {
-		results, err := backend.Search(ctx, query, maxResults)
+	for i, backend := range c.backends {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		attempt, cancel := withFallbackBudget(ctx, len(c.backends)-i)
+		started := time.Now()
+		results, err := backend.Search(attempt, query, maxResults)
+		slog.InfoContext(ctx, "检索后端", "provider", backend.Name(), "elapsed_ms", time.Since(started).Milliseconds(), "results", len(results), "ok", err == nil, "timeout", attempt.Err() == context.DeadlineExceeded)
+		cancel()
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		if err == nil && len(results) > 0 {
-			return results, nil
+			if i+1 == len(c.backends) {
+				return results, nil, nil
+			}
+			return results, NewSearchChain(c.backends[i+1:]), nil
 		}
 		if err != nil {
 			lastErr = fmt.Errorf("%s: %w", backend.Name(), err)
 		}
 	}
 	if lastErr != nil {
-		return nil, fmt.Errorf("所有搜索后端不可用，最后错误: %w", lastErr)
+		return nil, nil, fmt.Errorf("所有搜索后端不可用，最后错误: %w", lastErr)
 	}
-	return nil, fmt.Errorf("所有搜索后端返回空结果")
+	return nil, nil, fmt.Errorf("所有搜索后端返回空结果")
+}
+
+// withFallbackBudget 在当前请求的剩余时间内为后续后端保留尝试机会。
+func withFallbackBudget(ctx context.Context, remainingBackends int) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Deadline(); ok && remainingBackends > 1 {
+		return context.WithTimeout(ctx, time.Until(deadline)/time.Duration(remainingBackends))
+	}
+	return ctx, func() {}
 }
 
 // DuckDuckGo HTML 结果页正则（结构稳定，无需 HTML 解析器依赖）。

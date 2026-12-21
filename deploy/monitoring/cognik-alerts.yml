@@ -1,0 +1,37 @@
+groups:
+  - name: cognik
+    rules:
+      - alert: CognikTargetDown
+        expr: up{job="cognik"} == 0
+        for: 2m
+        annotations:
+          summary: "Prometheus 无法抓取 Cognik 实例"
+      - alert: CognikRetrievalErrors
+        expr: increase(cognik_operation_errors_total{operation="retrieval"}[10m]) >= 5
+        for: 5m
+        annotations:
+          summary: "Cognik 检索持续失败"
+      - alert: CognikEmbeddingTimeouts
+        expr: increase(cognik_operation_timeouts_total{operation="embedding"}[10m]) >= 5
+        for: 5m
+        annotations:
+          summary: "Cognik 向量化请求持续超时"
+      - alert: CognikEmbeddingErrors
+        expr: |
+          (
+            increase(cognik_operation_errors_total{operation="embedding"}[10m])
+            - increase(cognik_operation_timeouts_total{operation="embedding"}[10m])
+          ) >= 5
+        for: 5m
+        annotations:
+          summary: "Cognik 向量化请求持续出错"
+      - alert: CognikAgentRunErrors
+        expr: increase(cognik_operation_errors_total{operation="agent_run"}[10m]) >= 5
+        for: 5m
+        annotations:
+          summary: "Cognik Agent 生成持续失败"
+      - alert: CognikIndexingErrors
+        expr: increase(cognik_operation_errors_total{operation="indexing_job"}[10m]) >= 5
+        for: 5m
+        annotations:
+          summary: "Cognik 索引任务持续失败"

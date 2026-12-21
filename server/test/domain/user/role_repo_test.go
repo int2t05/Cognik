@@ -7,14 +7,11 @@ package user_test
 
 import (
 	"context"
-	"os"
-	"strconv"
 	"testing"
 
 	"cognik/internal/domain/user/role"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/shared/model"
+	"cognik/test/shared/dbutil"
 
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
@@ -22,19 +19,7 @@ import (
 
 func setupRoleTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	port, _ := strconv.Atoi(getEnv("TEST_DB_PORT", "5432"))
-	db, err := database.Init(config.DatabaseConfig{
-		Host: getEnv("TEST_DB_HOST", "localhost"), Port: port,
-		User: getEnv("TEST_DB_USER", "cognik"), Password: getEnv("TEST_DB_PASSWORD", "cognik_dev"),
-		DBName: getEnv("TEST_DB_NAME", "cognik_test"), SSLMode: getEnv("TEST_DB_SSLMODE", "disable"),
-	})
-	if err != nil {
-		t.Fatalf("连接测试数据库失败: %v", err)
-	}
-
-	if err := database.AutoMigrate(db, 1536); err != nil {
-		t.Fatalf("AutoMigrate 失败: %v", err)
-	}
+	db := dbutil.Open(t)
 	db.Exec(`CREATE TABLE IF NOT EXISTS roles (
 		id BIGSERIAL PRIMARY KEY, name VARCHAR(64) NOT NULL UNIQUE,
 		description VARCHAR(255), permissions JSONB, is_system BOOLEAN NOT NULL DEFAULT FALSE,
@@ -44,13 +29,6 @@ func setupRoleTestDB(t *testing.T) *gorm.DB {
 	db.Exec("DELETE FROM role_menus")
 	db.Exec("DELETE FROM roles")
 	return db
-}
-
-func getEnv(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return def
 }
 
 func TestRoleRepo_Create(t *testing.T) {

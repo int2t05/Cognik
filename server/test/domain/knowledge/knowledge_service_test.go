@@ -8,14 +8,23 @@
 package knowledge_test
 
 import (
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"strings"
 	"testing"
 
 	"cognik/internal/domain/knowledge"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
+	"cognik/internal/infra/storage"
 	"cognik/internal/shared/dto/request"
 	"cognik/internal/shared/model"
+	"cognik/test/shared/dbutil"
 
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
 
@@ -25,29 +34,11 @@ import (
 
 var knowledgeSvcDB *gorm.DB
 
-func init() {
-	cfg := config.DatabaseConfig{
-		Host:     "localhost",
-		Port:     5432,
-		User:     "cognik",
-		Password: "cognik_dev",
-		DBName:   "cognik_test",
-		SSLMode:  "disable",
-	}
-	db, err := database.Init(cfg)
-	if err != nil {
-		panic(err)
-	}
-	knowledgeSvcDB = db
-}
-
 func setupKnowledgeService(t *testing.T) *knowledge.KnowledgeService {
 	t.Helper()
+	knowledgeSvcDB = dbutil.Open(t)
 
 	// 确保测试表存在（init 只连接，不建表）
-	if err := database.AutoMigrate(knowledgeSvcDB, 1536); err != nil {
-		t.Fatalf("AutoMigrate 失败: %v", err)
-	}
 
 	// 清理测试数据（按 FK 逆序）
 	knowledgeSvcDB.Exec("DELETE FROM knowledge_chunks")
@@ -383,24 +374,142 @@ func TestKnowledgeService_Publish(t *testing.T) {
 	}
 }
 
-// TestKnowledgeService_Disable 停用已发布文章。
-// 当管道组件未初始化时，Disable 可能返回错误（无法删除向量）。
+// TestKnowledgeService_Disable 验证停用只需更新状态，现有分块由检索状态过滤。
 func TestKnowledgeService_Disable(t *testing.T) {
 	svc := setupKnowledgeService(t)
 	kb := createTestKB(t, svc, "停用测试库")
-	article := createTestArticle(t, svc, kb.ID, 4) // 已发布
+	article := createTestArticle(t, svc, kb.ID, model.ArticleStatusPublished)
 
-	err := svc.Disable(bgCtx, article.ID, 1)
-	if err == nil {
-		// 成功停用时验证 status=ArticleStatusDisabled(0)
-		var updated model.KnowledgeArticle
-		knowledgeSvcDB.First(&updated, article.ID)
-		if updated.Status != int16(model.ArticleStatusDisabled) {
-			t.Errorf("期望 status=%d(已停用), got %d", model.ArticleStatusDisabled, updated.Status)
+	require.NoError(t, svc.Disable(t.Context(), article.ID, 1))
+	var updated model.KnowledgeArticle
+	require.NoError(t, knowledgeSvcDB.First(&updated, article.ID).Error)
+	require.Equal(t, int16(model.ArticleStatusDisabled), updated.Status)
+}
+
+const articleTestBucket = "cognik-documents"
+
+// 两种存储运行同一份契约。MinIO 由隔离测试环境提供。
+func testArticleStorage(t *testing.T, verify func(*testing.T, storage.StorageClient)) {
+	t.Helper()
+	t.Run("local", func(t *testing.T) {
+		files, err := storage.NewLocalStorageClient(t.TempDir(), articleTestBucket)
+		require.NoError(t, err)
+		verify(t, files)
+	})
+	t.Run("minio", func(t *testing.T) {
+		endpoint := os.Getenv("TEST_MINIO_ENDPOINT")
+		if endpoint == "" {
+			t.Skip("未配置独立 MinIO 测试实例")
 		}
-	} else {
-		t.Logf("Disable 返回错误（预期：向量删除失败）: %v", err)
+		client, err := minio.New(endpoint, &minio.Options{
+			Creds: credentials.NewStaticV4(os.Getenv("TEST_MINIO_USER"), os.Getenv("TEST_MINIO_PASSWORD"), ""),
+		})
+		require.NoError(t, err)
+		files, err := storage.NewMinIOClient(client, articleTestBucket)
+		require.NoError(t, err)
+		verify(t, files)
+	})
+}
+
+func readTestArticleFile(t *testing.T, files storage.StorageClient, dir, name string) string {
+	t.Helper()
+	reader, err := files.DownloadFile(t.Context(), articleTestBucket, dir, name)
+	require.NoError(t, err)
+	defer reader.Close()
+	body, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	return string(body)
+}
+
+// 停用事务失败时，数据库仍指向可读的发布正文，重试后才清理原文件。
+func TestKnowledgeService_DisablePreservesFileOnRollback(t *testing.T) {
+	testArticleStorage(t, verifyDisablePreservesFileOnRollback)
+}
+
+func verifyDisablePreservesFileOnRollback(t *testing.T, files storage.StorageClient) {
+	setupKnowledgeService(t)
+	const bucket = articleTestBucket
+	svc := knowledge.NewKnowledgeService(knowledge.NewKnowledgeRepo(knowledgeSvcDB), knowledge.WithStorage(files))
+	ctx := t.Context()
+	kb := createTestKB(t, svc, "正文回滚测试库")
+	article := createTestArticle(t, svc, kb.ID, model.ArticleStatusPublished)
+	name := fmt.Sprintf("article-%d.md", article.ID)
+	publishedDir, draftDir := fmt.Sprintf("kb-%d/published", kb.ID), fmt.Sprintf("kb-%d/draft", kb.ID)
+	publishedPath, draftPath := bucket+"/"+publishedDir+"/"+name, bucket+"/"+draftDir+"/"+name
+	const content = "可读的正文"
+	require.NoError(t, knowledgeSvcDB.Model(article).Update("minio_path", publishedPath).Error)
+	require.NoError(t, files.UploadFile(ctx, bucket, publishedDir, name, strings.NewReader(content), int64(len(content)), "text/markdown"))
+
+	// 先执行 UPDATE，再模拟写入后的事务失败。
+	failure := errors.New("模拟正文路径更新后回滚")
+	const callback = "test:rollback_article_path"
+	updates := knowledgeSvcDB.Callback().Update()
+	require.NoError(t, updates.After("gorm:update").Register(callback, func(tx *gorm.DB) {
+		fields, _ := tx.Statement.Dest.(map[string]interface{})
+		if fields["minio_path"] == draftPath {
+			_ = tx.AddError(failure)
+		}
+	}))
+	disableErr := svc.Disable(ctx, article.ID, 1)
+	require.NoError(t, updates.Remove(callback))
+	require.ErrorIs(t, disableErr, failure)
+
+	var current model.KnowledgeArticle
+	require.NoError(t, knowledgeSvcDB.First(&current, article.ID).Error)
+	require.Equal(t, int16(model.ArticleStatusPublished), current.Status)
+	require.Equal(t, publishedPath, current.MinioPath)
+	require.Equal(t, content, readTestArticleFile(t, files, publishedDir, name))
+
+	require.NoError(t, svc.Disable(ctx, article.ID, 1))
+	require.NoError(t, knowledgeSvcDB.First(&current, article.ID).Error)
+	require.Equal(t, int16(model.ArticleStatusDisabled), current.Status)
+	require.Equal(t, draftPath, current.MinioPath)
+	require.Equal(t, content, readTestArticleFile(t, files, draftDir, name))
+	reader, err := files.DownloadFile(ctx, bucket, publishedDir, name)
+	if reader != nil {
+		_ = reader.Close()
 	}
+	require.ErrorIs(t, err, fs.ErrNotExist)
+}
+
+// 改写历史文章时分配独立路径，保留另一篇文章仍在引用的共同正文。
+func TestKnowledgeService_LegacySharedArticleFile(t *testing.T) {
+	testArticleStorage(t, verifyLegacySharedArticleFile)
+}
+
+func verifyLegacySharedArticleFile(t *testing.T, files storage.StorageClient) {
+	setupKnowledgeService(t)
+	svc := knowledge.NewKnowledgeService(knowledge.NewKnowledgeRepo(knowledgeSvcDB), knowledge.WithStorage(files))
+	ctx := t.Context()
+	kb := createTestKB(t, svc, "历史正文测试库")
+	first := createTestArticle(t, svc, kb.ID, model.ArticleStatusPublished)
+	second := createTestArticle(t, svc, kb.ID, model.ArticleStatusPublished)
+	legacyDir := fmt.Sprintf("kb-%d/published", kb.ID)
+	const legacyName, legacyBody = "同名文章.md", "历史共享内容"
+	legacyPath := articleTestBucket + "/" + legacyDir + "/" + legacyName
+	require.NoError(t, knowledgeSvcDB.Model(&model.KnowledgeArticle{}).
+		Where("id IN ?", []int64{first.ID, second.ID}).Update("minio_path", legacyPath).Error)
+	require.NoError(t, files.UploadFile(ctx, articleTestBucket, legacyDir, legacyName,
+		strings.NewReader(legacyBody), int64(len(legacyBody)), "text/markdown"))
+
+	require.NoError(t, svc.Disable(ctx, first.ID, 1))
+	disabled, err := svc.GetArticleDetail(ctx, first.ID)
+	require.NoError(t, err)
+	require.Equal(t, legacyPath, disabled.MinioPath)
+	require.Equal(t, legacyBody, readTestArticleFile(t, files, legacyDir, legacyName))
+
+	const title, content = "第一篇独立草稿", "新版正文"
+	require.NoError(t, svc.UpdateArticle(ctx, first.ID, request.UpdateArticleRequest{Title: title, Content: content}))
+	edited, err := svc.GetArticleDetail(ctx, first.ID)
+	require.NoError(t, err)
+	draftDir, draftName := fmt.Sprintf("kb-%d/draft", kb.ID), fmt.Sprintf("article-%d.md", first.ID)
+	require.Equal(t, articleTestBucket+"/"+draftDir+"/"+draftName, edited.MinioPath)
+	require.Equal(t, "# "+title+"\n\n"+content, readTestArticleFile(t, files, draftDir, draftName))
+	unchanged, err := svc.GetArticleDetail(ctx, second.ID)
+	require.NoError(t, err)
+	require.Equal(t, int16(model.ArticleStatusPublished), unchanged.Status)
+	require.Equal(t, legacyPath, unchanged.MinioPath)
+	require.Equal(t, legacyBody, readTestArticleFile(t, files, legacyDir, legacyName))
 }
 
 // TestKnowledgeService_ListArticles 分页查询文章列表。

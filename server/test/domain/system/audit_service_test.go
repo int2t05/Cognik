@@ -5,14 +5,11 @@ package system_test
 
 import (
 	"context"
-	"os"
-	"strconv"
 	"testing"
 
 	"cognik/internal/domain/system/audit"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/shared/model"
+	"cognik/test/shared/dbutil"
 
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
@@ -20,19 +17,7 @@ import (
 
 func setupAuditServiceTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	port, _ := strconv.Atoi(envOrDefault("TEST_DB_PORT", "5432"))
-	db, err := database.Init(config.DatabaseConfig{
-		Host: envOrDefault("TEST_DB_HOST", "localhost"), Port: port,
-		User: envOrDefault("TEST_DB_USER", "cognik"), Password: envOrDefault("TEST_DB_PASSWORD", "cognik_dev"),
-		DBName: envOrDefault("TEST_DB_NAME", "cognik_test"), SSLMode: envOrDefault("TEST_DB_SSLMODE", "disable"),
-	})
-	if err != nil {
-		t.Fatalf("连接测试数据库失败: %v", err)
-	}
-
-	if err := database.AutoMigrate(db, 1536); err != nil {
-		t.Fatalf("AutoMigrate 失败: %v", err)
-	}
+	db := dbutil.Open(t)
 	db.Exec(`CREATE TABLE IF NOT EXISTS users (
 		id BIGSERIAL PRIMARY KEY, username VARCHAR(64) NOT NULL, password_hash VARCHAR(255) NOT NULL,
 		real_name VARCHAR(64) NOT NULL, phone VARCHAR(20) NOT NULL,
@@ -47,13 +32,6 @@ func setupAuditServiceTestDB(t *testing.T) *gorm.DB {
 	// 注意：测试期望空表起始，必须清空所有审计日志而非仅 test_ 前缀
 	db.Exec("DELETE FROM audit_logs")
 	return db
-}
-
-func envOrDefault(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return def
 }
 
 func TestAuditService_List_All(t *testing.T) {

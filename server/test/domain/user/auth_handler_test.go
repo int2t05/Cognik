@@ -16,18 +16,15 @@ import (
 	"cognik/internal/domain/user/account"
 	"cognik/internal/domain/user/auth"
 	"cognik/internal/domain/user/role"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/shared/model"
 	"cognik/internal/shared/pkg/hash"
+	"cognik/test/shared/dbutil"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
-
-// testJWTConfig 返回测试用 JWT 配置，与 config.yaml 默认值一致。
 
 // setupTestRouter 创建测试用 Gin 引擎，绑定认证路由。
 func setupTestRouter(authHandler *auth.AuthHandler) *gin.Engine {
@@ -47,40 +44,7 @@ func setupTestRouter(authHandler *auth.AuthHandler) *gin.Engine {
 // setupHandlerTestDB 初始化测试数据库。
 func setupHandlerTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-
-	dbCfg := config.DatabaseConfig{
-		Host:     "localhost",
-		Port:     5432,
-		User:     "cognik",
-		Password: "cognik_dev",
-		DBName:   "cognik_test",
-		SSLMode:  "disable",
-	}
-
-	db, err := database.Init(dbCfg)
-	if err != nil {
-		t.Fatalf("初始化数据库失败: %v", err)
-	}
-
-	if err := database.AutoMigrate(db, 1536); err != nil {
-		t.Fatalf("AutoMigrate 失败: %v", err)
-	}
-
-	err = db.Exec(`CREATE TABLE IF NOT EXISTS users (
-		id BIGSERIAL PRIMARY KEY,
-		username VARCHAR(64) NOT NULL UNIQUE,
-		password_hash VARCHAR(255) NOT NULL,
-		real_name VARCHAR(64) NOT NULL,
-		phone VARCHAR(11) NOT NULL,
-		email VARCHAR(128),
-		status SMALLINT NOT NULL DEFAULT 1,
-		first_login BOOLEAN NOT NULL DEFAULT TRUE,
-		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-	)`).Error
-	if err != nil {
-		t.Fatalf("创建 users 表失败: %v", err)
-	}
+	db := dbutil.Open(t)
 
 	return db
 }
@@ -92,6 +56,7 @@ func setupAuthHandler(t *testing.T, db *gorm.DB) *auth.AuthHandler {
 	userRepo := account.NewUserRepo(db)
 	menuRepo := role.NewMenuRepo(db)
 	authService := auth.NewAuthService(userRepo, menuRepo, db, testJWTConfig())
+	t.Cleanup(authService.Shutdown)
 	return auth.NewAuthHandler(authService)
 }
 

@@ -23,12 +23,20 @@ export interface StoredAuth {
   menus: unknown[];
 }
 
+/** 读取路由守卫为同一会话续期后写入的访问令牌。 */
+export function currentAccessToken(token: string | null, refreshToken: string | null): string | null {
+  if (typeof document === 'undefined' || !refreshToken) return token;
+  const cookies = Object.fromEntries(document.cookie.split(/;\s*/).map(cookie => cookie.split('=', 2)));
+  return cookies.refresh_token === refreshToken && cookies.access_token || token;
+}
+
 export function readAuth(): StoredAuth | null {
   if (typeof window === 'undefined') return null;
   try {
     const raw = localStorage.getItem(AUTH_KEY);
     if (!raw) return null;
-    return JSON.parse(raw) as StoredAuth;
+    const auth = JSON.parse(raw) as StoredAuth;
+    return { ...auth, token: currentAccessToken(auth.token, auth.refreshToken) ?? auth.token };
   } catch {
     return null;
   }

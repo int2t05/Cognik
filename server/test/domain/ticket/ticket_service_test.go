@@ -12,30 +12,20 @@ import (
 	"testing"
 	"time"
 
+	"cognik/internal/domain/system/audit"
+	"cognik/internal/domain/system/message"
 	"cognik/internal/domain/ticket"
-	"cognik/internal/infra/config"
-	"cognik/internal/infra/database"
 	"cognik/internal/infra/runtime"
 	"cognik/internal/shared/dto/request"
 	"cognik/internal/shared/model"
+	"cognik/test/shared/dbutil"
 
 	"gorm.io/gorm"
 )
 
 func setupTicketServiceDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	dbCfg := config.DatabaseConfig{
-		Host: "localhost", Port: 5432, User: "cognik", Password: "cognik_dev",
-		DBName: "cognik_test", SSLMode: "disable",
-	}
-	db, err := database.Init(dbCfg)
-	if err != nil {
-		t.Fatalf("初始化数据库失败: %v", err)
-	}
-
-	if err := database.AutoMigrate(db, 1536); err != nil {
-		t.Fatalf("AutoMigrate 失败: %v", err)
-	}
+	db := dbutil.Open(t)
 	db.Exec(`CREATE TABLE IF NOT EXISTS users (
 		id BIGSERIAL PRIMARY KEY, username VARCHAR(64) NOT NULL UNIQUE,
 		password_hash VARCHAR(255) NOT NULL, real_name VARCHAR(64) NOT NULL,
@@ -101,7 +91,7 @@ func TestTicketService_CreateTicket(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_create")
 
 	req := request.CreateTicketRequest{
@@ -145,7 +135,7 @@ func TestTicketService_CreateTicket_Validation(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_val")
 
 	// 标题为空
@@ -156,12 +146,12 @@ func TestTicketService_CreateTicket_Validation(t *testing.T) {
 		t.Fatal("标题为空应返回错误")
 	}
 
-	// 紧急程度无效
+	// 描述为空
 	err = svc.CreateTicket(bgCtx, request.CreateTicketRequest{
-		Title: "测试", Description: "描述", ContactPhone: "13800000001",
+		Title: "测试", Description: " ", ContactPhone: "13800000001",
 	}, user.ID)
 	if err == nil {
-		t.Fatal("紧急程度无效应返回错误")
+		t.Fatal("描述为空应返回错误")
 	}
 
 	// 手机号为空
@@ -181,7 +171,7 @@ func TestTicketService_SupplementTicket(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_supp")
 
 	// 创建申告并设置为"需补充信息"状态
@@ -223,7 +213,7 @@ func TestTicketService_SupplementTicket_WrongStatus(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_supp_ws")
 
 	// 创建待处理状态的申告（不是"需补充信息"）
@@ -245,7 +235,7 @@ func TestTicketService_SupplementTicket_NotOwner(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	owner := createTestUserForService(t, db, "tsvc_supp_owner")
 	other := createTestUserForService(t, db, "tsvc_supp_other")
 
@@ -271,7 +261,7 @@ func TestTicketService_UpdateStatus_Start(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_start")
 	operator := createTestUserForService(t, db, "tsvc_start_op")
 
@@ -308,7 +298,7 @@ func TestTicketService_UpdateStatus_RequestInfo(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_reqinfo")
 	operator := createTestUserForService(t, db, "tsvc_reqinfo_op")
 
@@ -340,7 +330,7 @@ func TestTicketService_UpdateStatus_RequestInfoExceeded(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_exceed")
 	operator := createTestUserForService(t, db, "tsvc_exceed_op")
 
@@ -370,7 +360,7 @@ func TestTicketService_UpdateStatus_RequestInfoAtomicCheck(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_atomic")
 	operator := createTestUserForService(t, db, "tsvc_atomic_op")
 
@@ -378,6 +368,7 @@ func TestTicketService_UpdateStatus_RequestInfoAtomicCheck(t *testing.T) {
 	ticket := &model.Ticket{
 		TicketNo: fmt.Sprintf("TK-ATOM-%d", time.Now().UnixNano()),
 		UserID:   user.ID, Title: "原子检查测试", Description: "描述",
+		Status:          model.TicketStatusProcessing,
 		SupplementCount: 3,
 	}
 	requireNoErr(t, db.Create(ticket).Error)
@@ -405,7 +396,7 @@ func TestTicketService_UpdateStatus_Resolve(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_resolve")
 	operator := createTestUserForService(t, db, "tsvc_resolve_op")
 
@@ -433,7 +424,7 @@ func TestTicketService_UpdateStatus_Close(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_close")
 	operator := createTestUserForService(t, db, "tsvc_close_op")
 
@@ -461,7 +452,7 @@ func TestTicketService_UpdateStatus_InvalidAction(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_invact")
 	operator := createTestUserForService(t, db, "tsvc_invact_op")
 
@@ -483,7 +474,7 @@ func TestTicketService_UpdateStatus_WrongPreStatus(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_wps")
 	operator := createTestUserForService(t, db, "tsvc_wps_op")
 
@@ -510,7 +501,7 @@ func TestTicketService_AddRecord(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_record")
 	operator := createTestUserForService(t, db, "tsvc_record_op")
 
@@ -550,7 +541,7 @@ func TestTicketService_ListByUser(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_listbyuser")
 
 	for i := 0; i < 3; i++ {
@@ -578,7 +569,7 @@ func TestTicketService_ListByUser_StatusFilter(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_listbyuser_status")
 
 	// 创建 3 条不同状态：1=待处理、2=处理中、5=已关闭
@@ -593,25 +584,37 @@ func TestTicketService_ListByUser_StatusFilter(t *testing.T) {
 
 	// status=1 仅返回待处理
 	r1, err := svc.ListByUser(bgCtx, user.ID, 1, 10, "", 1)
-	if err != nil { t.Fatalf("期望无错误, got %v", err) }
-	if r1.Total != 1 { t.Errorf("status=1 期望 1 条, got %d", r1.Total) }
+	if err != nil {
+		t.Fatalf("期望无错误, got %v", err)
+	}
+	if r1.Total != 1 {
+		t.Errorf("status=1 期望 1 条, got %d", r1.Total)
+	}
 
 	// status=5 仅返回已关闭
 	r5, err := svc.ListByUser(bgCtx, user.ID, 1, 10, "", 5)
-	if err != nil { t.Fatalf("期望无错误, got %v", err) }
-	if r5.Total != 1 { t.Errorf("status=5 期望 1 条, got %d", r5.Total) }
+	if err != nil {
+		t.Fatalf("期望无错误, got %v", err)
+	}
+	if r5.Total != 1 {
+		t.Errorf("status=5 期望 1 条, got %d", r5.Total)
+	}
 
 	// status=-1 返回全部
 	rAll, err := svc.ListByUser(bgCtx, user.ID, 1, 10, "", -1)
-	if err != nil { t.Fatalf("期望无错误, got %v", err) }
-	if rAll.Total != 3 { t.Errorf("status=-1 期望 3 条, got %d", rAll.Total) }
+	if err != nil {
+		t.Fatalf("期望无错误, got %v", err)
+	}
+	if rAll.Total != 3 {
+		t.Errorf("status=-1 期望 3 条, got %d", rAll.Total)
+	}
 }
 
 func TestTicketService_ListAll(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_listall")
 
 	tickets := []model.Ticket{
@@ -650,7 +653,7 @@ func TestTicketService_GetDetail(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_detail")
 
 	ticket := &model.Ticket{
@@ -695,7 +698,7 @@ func TestTicketService_BatchClose(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_bclose")
 	operator := createTestUserForService(t, db, "tsvc_bclose_op")
 	now := time.Now()
@@ -742,7 +745,7 @@ func TestTicketService_Deadline(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), message.NewMessageService(message.NewMessageRepo(db)), nil, nil)
 	user := createTestUserForService(t, db, "tsvc_deadline")
 	now := time.Now()
 
@@ -770,14 +773,13 @@ func TestTicketService_Deadline(t *testing.T) {
 	requireNoErr(t, db.Create(tFuture).Error)
 	requireNoErr(t, db.Create(tNoDeadline).Error)
 
-	// ScanOverdueTickets：msgSvc 为 nil，通知静默跳过，但应返回超时条数 1
+	// 只有超期且未完结的工单收到提醒。
 	notified, err := svc.ScanOverdueTickets(bgCtx, now)
 	requireNoErr(t, err)
 	if notified != 1 {
 		t.Errorf("期望 1 条超时申告被扫描, got %d", notified)
 	}
 }
-
 
 // =============================================================================
 // WithdrawTicket — 用户撤回未处理申告
@@ -787,7 +789,7 @@ func TestTicketService_WithdrawTicket(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_withdraw")
 
 	ticket := &model.Ticket{
@@ -811,7 +813,7 @@ func TestTicketService_WithdrawTicket_WrongStatus(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	user := createTestUserForService(t, db, "tsvc_withdraw_ws")
 
 	// 处理中状态（非待处理）不可撤回
@@ -831,7 +833,7 @@ func TestTicketService_WithdrawTicket_NotOwner(t *testing.T) {
 	db := setupTicketServiceDB(t)
 	cleanTicketServiceTables(t, db)
 	repo := ticket.NewTicketRepo(db)
-	svc := ticket.NewTicketService(repo, nil, runtime.NewGormTxManager(db), nil, nil, nil)
+	svc := ticket.NewTicketService(repo, audit.NewAuditService(audit.NewAuditRepo(db)), runtime.NewGormTxManager(db), nil, nil, nil)
 	owner := createTestUserForService(t, db, "tsvc_withdraw_owner")
 	other := createTestUserForService(t, db, "tsvc_withdraw_other")
 

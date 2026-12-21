@@ -3,6 +3,7 @@
 package ticket
 
 import (
+	"cognik/internal/shared/pkg/identity"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,10 +31,7 @@ type AppError = errcode.AppError
 
 // MessageNotifier 工单通知接口（消费者接口）。
 type MessageNotifier interface {
-	NotifySupplement(ctx context.Context, ticketID int64, userID int64, ticketTitle string) error
-	NotifyTicketResolved(ctx context.Context, ticketID int64, userID int64, ticketTitle string) error
-	NotifyTicketClosed(ctx context.Context, ticketID int64, userID int64, ticketTitle string) error
-	NotifyTicketOverdue(ctx context.Context, ticketID int64, userID int64, ticketTitle string) error
+	NotifyTicket(ctx context.Context, tx *gorm.DB, msgType string, ticketID, userID int64, ticketTitle string) error
 }
 
 // KnowledgeCandidateSaver 知识候选保存接口（消费者接口）。
@@ -168,6 +167,34 @@ func (s *TicketService) CreateSystemTicket(ctx context.Context, req request.Syst
 	return nil
 }
 
+// CreateTurboTicket 将提案、Agent 处理记录与审计加入缺口提交事务。
+func (s *TicketService) CreateTurboTicket(ctx context.Context, tx *gorm.DB, userID, kbID int64, title, question string) (int64, error) {
+	number, err := generateTicketNo()
+	if err != nil {
+		return 0, err
+	}
+	item := model.Ticket{
+		TicketNo: number, UserID: userID, RelatedKBID: &kbID, Source: model.TicketSourceTurbo,
+		Status: model.TicketStatusPending, Title: title, Description: question,
+	}
+	repo := NewTicketRepo(tx)
+	if err := repo.Create(ctx, &item); err != nil {
+		return 0, err
+	}
+	if err := s.RecordTurboAction(ctx, tx, item.ID, "auto_created", "propose", "Turbo Agent 根据检索缺口提出"); err != nil {
+		return 0, err
+	}
+	return item.ID, nil
+}
+
+// RecordTurboAction 用系统身份提交 Agent 的工单记录与审计。
+func (s *TicketService) RecordTurboAction(ctx context.Context, tx *gorm.DB, id int64, action, auditAction, content string) error {
+	if err := NewTicketRepo(tx).CreateRecord(ctx, &model.TicketRecord{TicketID: id, Action: action, Content: content}); err != nil {
+		return err
+	}
+	return s.auditWriter.WriteWithTx(ctx, tx, 0, "ticket.turbo."+auditAction, "ticket", id, "")
+}
+
 // =============================================================================
 // UpdateTicket / SupplementTicket
 // =============================================================================
@@ -190,27 +217,66 @@ func (s *TicketService) UpdateTicket(ctx context.Context, id int64, userID int64
 	}
 
 	// 仅更新非空字段
+	fields := make(map[string]any)
 	if req.Title != "" {
-		ticket.Title = req.Title
+		fields["title"] = req.Title
 	}
 	if req.Description != "" {
-		ticket.Description = req.Description
+		fields["description"] = req.Description
 	}
 	if req.ContactPhone != "" {
-		ticket.ContactPhone = req.ContactPhone
+		fields["contact_phone"] = req.ContactPhone
 	}
 	if req.ContactEmail != "" {
-		ticket.ContactEmail = req.ContactEmail
+		fields["contact_email"] = req.ContactEmail
 	}
 	if len(req.Tags) > 0 {
-		ticket.Tags = marshalTicketTags(req.Tags)
+		fields["tags"] = marshalTicketTags(req.Tags)
 	}
 	// DeadlineAt：nil 不更新，非 nil 设置（PATCH 语义，不支持清空）
 	if req.DeadlineAt != nil {
-		ticket.DeadlineAt = req.DeadlineAt
+		fields["deadline_at"] = req.DeadlineAt
 	}
 
-	return s.repo.Update(ctx, ticket)
+	if len(fields) == 0 {
+		return nil
+	}
+	topicChanged := (req.Title != "" && req.Title != ticket.Title) || (req.Description != "" && req.Description != ticket.Description)
+	autoTopicChanged := ticket.Source == model.TicketSourceTurbo && topicChanged && ticket.TurboReview != "needs_attention"
+	handoff := autoTopicChanged && ticket.RelatedArticleID != nil
+	requeue := autoTopicChanged && ticket.RelatedArticleID == nil && ticket.TurboReview == "" && (ticket.Status == model.TicketStatusPending || ticket.TurboClaim != "")
+	update := func(repo *TicketRepo) error {
+		rows, err := repo.Update(ctx, ticket, fields)
+		if err != nil {
+			return err
+		}
+		if rows == 0 {
+			return AppError{Code: errcode.ErrConflict, Message: "工单已变更，请刷新后重试"}
+		}
+		return nil
+	}
+	if !handoff && !requeue {
+		return update(s.repo)
+	}
+
+	// 作废旧问题的领取凭证，防止复核、发布或索引收尾沿用旧结论。
+	fields["turbo_claim"] = ""
+	fields["turbo_ready_at"] = nil
+	if requeue {
+		fields["status"] = model.TicketStatusPending
+		fields["turbo_attempts"] = 0
+	} else {
+		fields["turbo_review"] = "needs_attention"
+	}
+	return s.txManager.Transaction(ctx, func(tx *gorm.DB) error {
+		if err := update(NewTicketRepo(tx)); err != nil {
+			return err
+		}
+		if requeue {
+			return s.RecordTurboAction(ctx, tx, id, "turbo_retry", "research_retry", "工单内容已更新，将按最新内容重新调研")
+		}
+		return s.RecordTurboAction(ctx, tx, id, "turbo_needs_attention", "needs_attention", "工单问题已变更，关联文章需人工核查")
+	})
 }
 
 // SupplementTicket 补充工单信息（仅工单人，仅 NeedSupplement 状态，CAS 转 Processing，事务原子）。
@@ -246,7 +312,7 @@ func (s *TicketService) SupplementTicket(ctx context.Context, id int64, userID i
 		}
 
 		// CAS: 仅在 status=NeedSupplement 时更新为 Processing
-		rows, err := txRepo.UpdateStatus(ctx, id, int(model.TicketStatusNeedSupplement), int(model.TicketStatusProcessing))
+		rows, err := txRepo.UpdateStatus(ctx, ticket, model.TicketStatusProcessing)
 		if err != nil {
 			return err
 		}
@@ -290,7 +356,7 @@ func (s *TicketService) WithdrawTicket(ctx context.Context, id int64, userID int
 		}
 
 		// CAS: 仅在 status=Pending 时更新为 Withdrawn
-		rows, err := txRepo.UpdateStatus(ctx, id, int(model.TicketStatusPending), int(model.TicketStatusWithdrawn))
+		rows, err := txRepo.UpdateStatus(ctx, ticket, model.TicketStatusWithdrawn)
 		if err != nil {
 			return err
 		}
@@ -317,7 +383,7 @@ func (s *TicketService) UpdateStatus(ctx context.Context, id int64, operatorID i
 	}
 
 	var newStatus int16
-	var recordAction string
+	var noticeType string
 
 	switch req.Action {
 	case model.TicketActionStart:
@@ -325,29 +391,20 @@ func (s *TicketService) UpdateStatus(ctx context.Context, id int64, operatorID i
 			return AppError{Code: errcode.ErrParam, Message: "仅待处理状态可开始处理"}
 		}
 		newStatus = model.TicketStatusProcessing
-		recordAction = model.TicketActionStart
 
 	case model.TicketActionRequestInfo:
 		if ticket.Status != model.TicketStatusProcessing {
 			return AppError{Code: errcode.ErrParam, Message: "仅处理中状态可请求补充信息"}
 		}
-		// 原子自增 supplement_count，WHERE supplement_count < 3 保证并发安全
-		ok, err := s.repo.IncrementSupplementCount(ctx, id)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return AppError{Code: errcode.ErrParam, Message: "补充信息次数已达上限（3次）"}
-		}
 		newStatus = model.TicketStatusNeedSupplement
-		recordAction = model.TicketActionRequestInfo
+		noticeType = model.MessageTypeTicketSupplement
 
 	case model.TicketActionResolve:
 		if ticket.Status != model.TicketStatusProcessing {
 			return AppError{Code: errcode.ErrParam, Message: "仅处理中状态可解决"}
 		}
 		newStatus = model.TicketStatusResolved
-		recordAction = model.TicketActionResolve
+		noticeType = model.MessageTypeTicketResolved
 
 	case model.TicketActionClose:
 		// 已关闭不允许重复关闭；已解决不允许回退为关闭
@@ -357,30 +414,42 @@ func (s *TicketService) UpdateStatus(ctx context.Context, id int64, operatorID i
 		if ticket.Status == model.TicketStatusResolved {
 			return AppError{Code: errcode.ErrParam, Message: "已解决的工单不允许关闭"}
 		}
+		if !slices.Contains(activeTicketStatuses, ticket.Status) {
+			return AppError{Code: errcode.ErrParam, Message: "仅未完结的工单可关闭"}
+		}
 		newStatus = model.TicketStatusClosed
-		recordAction = model.TicketActionClose
+		noticeType = model.MessageTypeTicketClosed
 
 	default:
 		return AppError{Code: errcode.ErrParam, Message: "不支持的操作类型: " + req.Action}
 	}
 
-	// 事务内原子执行：UpdateStatus(CAS) + CreateRecord + 审计日志
+	// 状态、处理记录、审计和站内消息一同提交。
 	err = s.txManager.Transaction(ctx, func(tx *gorm.DB) error {
 		txRepo := NewTicketRepo(tx)
 
 		// CAS 防并发
-		rows, err := txRepo.UpdateStatus(ctx, id, int(ticket.Status), int(newStatus))
+		rows, err := txRepo.UpdateStatus(ctx, ticket, newStatus)
 		if err != nil {
 			return err
 		}
 		if rows == 0 {
 			return AppError{Code: errcode.ErrParam, Message: "工单状态已变更，请刷新后重试"}
 		}
+		if req.Action == model.TicketActionRequestInfo {
+			ok, err := txRepo.IncrementSupplementCount(ctx, id)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return AppError{Code: errcode.ErrParam, Message: "补充信息次数已达上限（3次）"}
+			}
+		}
 
 		record := &model.TicketRecord{
 			TicketID:   id,
 			OperatorID: operatorID,
-			Action:     recordAction,
+			Action:     req.Action,
 			Content:    req.Result,
 		}
 		if err := txRepo.CreateRecord(ctx, record); err != nil {
@@ -390,31 +459,16 @@ func (s *TicketService) UpdateStatus(ctx context.Context, id int64, operatorID i
 		if err := s.auditWriter.WriteWithTx(ctx, tx, operatorID, "ticket."+req.Action, "ticket", id, ""); err != nil {
 			return err
 		}
+		if noticeType != "" && s.msgSvc != nil {
+			return s.msgSvc.NotifyTicket(ctx, tx, noticeType, id, ticket.UserID, ticket.Title)
+		}
 		return nil
 	})
 	if err != nil {
 		return err
 	}
 
-	// request_info 成功后同步通知工单人
-	if s.msgSvc != nil {
-		switch recordAction {
-		case model.TicketActionRequestInfo:
-			if err := s.msgSvc.NotifySupplement(ctx, id, ticket.UserID, ticket.Title); err != nil {
-				slog.Warn("补充信息通知失败", "ticket_id", id, "error", err)
-			}
-		case model.TicketActionResolve:
-			if err := s.msgSvc.NotifyTicketResolved(ctx, id, ticket.UserID, ticket.Title); err != nil {
-				slog.Warn("已解决通知失败", "ticket_id", id, "error", err)
-			}
-		case model.TicketActionClose:
-			if err := s.msgSvc.NotifyTicketClosed(ctx, id, ticket.UserID, ticket.Title); err != nil {
-				slog.Warn("已关闭通知失败", "ticket_id", id, "error", err)
-			}
-		}
-	}
-
-	slog.Info("工单状态变更", "ticket_id", id, "action", recordAction,
+	slog.Info("工单状态变更", "ticket_id", id, "action", req.Action,
 		"from", ticket.Status, "to", newStatus, "operator", operatorID)
 	return nil
 }
@@ -624,13 +678,12 @@ func (s *TicketService) AutoClose(ctx context.Context, olderThan time.Time) (int
 		for _, id := range ids {
 			if err := tx.Create(&model.TicketRecord{
 				TicketID: id, OperatorID: 0, Action: "auto_close",
-				Content: "系统自动关闭：工单超过 7 天未处理", CreatedAt: now,
+				Content: "系统自动关闭：工单超过 7 天未完结", CreatedAt: now,
 			}).Error; err != nil {
-				slog.Warn("auto_close 创建记录失败，跳过该工单", "ticket_id", id, "error", err)
-				continue
+				return fmt.Errorf("写入自动关闭工单 %d 的处理记录失败: %w", id, err)
 			}
 			if err := s.auditWriter.WriteWithTx(ctx, tx, 0, "ticket.auto_close", "ticket", id, ""); err != nil {
-				continue
+				return fmt.Errorf("写入自动关闭工单 %d 的审计失败: %w", id, err)
 			}
 		}
 
@@ -638,23 +691,48 @@ func (s *TicketService) AutoClose(ctx context.Context, olderThan time.Time) (int
 		return nil
 	})
 
-	return closedCount, err
+	if err != nil {
+		return 0, err
+	}
+	return closedCount, nil
 }
 
-// ScanOverdueTickets 扫描已超时未完结的工单并逐条发送超时通知（Scheduler 调用）。
-// 返回处理的超时工单条数。同一工单可能被重复扫描——由消息去重或人工处理后自愈，此处不持久化已通知标记。
+// ScanOverdueTickets 为每次处理时限发送一次提醒，并返回新增消息数。
 func (s *TicketService) ScanOverdueTickets(ctx context.Context, now time.Time) (int64, error) {
-	tickets, err := s.repo.ListOverdue(ctx, now)
+	if s.msgSvc == nil {
+		return 0, nil
+	}
+	ids, err := s.repo.listOverdueIDs(ctx, now)
 	if err != nil {
 		return 0, err
 	}
 	var notified int64
-	for _, t := range tickets {
-		if err := s.NotifyTicketOverdue(ctx, t.ID, t.UserID, t.Title); err != nil {
-			slog.Warn("超时通知发送失败", "ticket_id", t.ID, "error", err)
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return notified, err
+		}
+		var sent bool
+		err := s.txManager.Transaction(ctx, func(tx *gorm.DB) error {
+			ticket, claimed, err := NewTicketRepo(tx).claimOverdue(ctx, id, now)
+			if err != nil || !claimed {
+				return err
+			}
+			if err := s.msgSvc.NotifyTicket(ctx, tx, model.MessageTypeTicketOverdue, id, ticket.UserID, ticket.Title); err != nil {
+				return err
+			}
+			sent = true
+			return nil
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return notified, ctx.Err()
+			}
+			slog.Warn("超时通知发送失败", "ticket_id", id, "error", err)
 			continue
 		}
-		notified++
+		if sent {
+			notified++
+		}
 	}
 	return notified, nil
 }
@@ -683,7 +761,7 @@ func (s *TicketService) CreateKnowledgeCandidate(ctx context.Context, id int64, 
 	if s.knowledgeCandidate == nil {
 		return AppError{Code: errcode.ErrUnknown, Message: "知识库服务未初始化"}
 	}
-	if _, err := s.knowledgeCandidate.CreateArticle(ctx, articleReq, userID); err != nil {
+	if _, err := s.knowledgeCandidate.CreateArticle(identity.WithLibrary(ctx, 0), articleReq, userID); err != nil {
 		return err
 	}
 
@@ -746,12 +824,4 @@ func (s *TicketService) BatchClose(ctx context.Context, ids []int64, operatorID 
 		results[i].Success = true
 	}
 	return results
-}
-
-// NotifyTicketOverdue 通知工单处理超时（调度器调用，通知工单创建人）。
-func (s *TicketService) NotifyTicketOverdue(ctx context.Context, ticketID int64, userID int64, ticketTitle string) error {
-	if s.msgSvc != nil {
-		return s.msgSvc.NotifyTicketOverdue(ctx, ticketID, userID, ticketTitle)
-	}
-	return nil
 }

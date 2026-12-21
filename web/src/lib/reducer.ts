@@ -1,10 +1,10 @@
 // Agent 对话流式事件 reducer（纯函数）。
 //
-// 处理 6 种事件：reasoning / token / tool_call / tool_result / done / error。
+// 从持久化快照恢复，或按序追加实时事件。
 // 消息用 parts 数组累积。
 // seq 去重保证断线重连不重复。
 
-import type { ChatMessage, MessagePart, SessionStream, SSEEvent } from './types'
+import type { ChatMessage, MessagePart, SessionStream, SSEEvent, ThreadMessage } from './types'
 
 /** 创建初始会话流状态。 */
 export function createSessionStream(): SessionStream {
@@ -29,26 +29,43 @@ function updateLastAssistant(state: SessionStream, fn: (msg: ChatMessage) => Cha
 
 /** reduceStreamEvent 纯函数：处理单个 SSE 事件，返回新状态。 */
 export function reduceStreamEvent(state: SessionStream, evt: SSEEvent): SessionStream {
+  if (evt.type === 'snapshot' && evt.snapshot) {
+    const reply = parseThreadMessage(evt.snapshot)
+    const index = state.messages.length - 1
+    const previous = state.messages[index]
+    if (previous?.role !== 'assistant' || (previous.messageId && previous.messageId !== reply.messageId)) return state
+    const messages = [...state.messages]
+    messages[index] = { ...reply, id: previous.id }
+    const status = reply.status === 'streaming' ? 'streaming' : reply.status === 'error' ? 'error' : 'idle'
+    return { ...state, messages, status, lastSeq: evt.seq }
+  }
   if (evt.seq <= state.lastSeq) return state
-  const s: SessionStream = { ...state, lastSeq: evt.seq }
+  let s: SessionStream = { ...state, lastSeq: evt.seq }
+  const last = state.messages.at(-1)
+  if (evt.message_id && last?.role === 'assistant') {
+    if (last.messageId && last.messageId !== evt.message_id) return state
+    if (!last.messageId) s = updateLastAssistant(s, (msg) => ({ ...msg, messageId: evt.message_id }))
+  }
 
   // 带 task_id 的子 Agent 事件 → 归入对应 dispatch_subagent tool_call 卡片，不混入主 Agent 文本。
-  if (evt.task_id) {
+  const taskId = evt.task_id
+  if (taskId) {
     return updateLastAssistant(s, (msg) => {
-      const parts = [...msg.parts] as any[]
+      const parts = [...msg.parts]
       // 优先按 task_id 找已映射的卡片；找不到则按 evt.id（ack 阶段，part id 仍是 tool_use_id）。
-      let idx = parts.findIndex(p => p.type === 'tool_call' && p.id === evt.task_id)
+      let idx = parts.findIndex(p => p.type === 'tool_call' && p.id === taskId)
       if (idx < 0 && evt.id) {
         idx = parts.findIndex(p => p.type === 'tool_call' && p.id === evt.id)
       }
       if (idx < 0) {
         parts.push({
-          type: 'tool_call', id: evt.task_id, label: 'dispatch_subagent',
+          type: 'tool_call', id: taskId, label: 'dispatch_subagent',
           content: '', status: 'running',
         })
         idx = parts.length - 1
       }
       const part = parts[idx]
+      if (part.type !== 'tool_call') return msg
       if (evt.type === 'token' || evt.type === 'reasoning') {
         // 子 Agent 的思考/输出 → 追加到卡片 content
         parts[idx] = { ...part, content: (part.content || '') + (evt.content ?? '') }
@@ -57,10 +74,10 @@ export function reduceStreamEvent(state: SessionStream, evt: SSEEvent): SessionS
       } else if (evt.type === 'tool_result') {
         // ack tool_result（id=tool_use_id ≠ task_id）：把卡片 id 统一为 task_id（后续事件按 task_id 命中），保持 running。
         // task_completion tool_result（id=task_id）：标记 done + 追加最终结果。
-        const isCompletion = evt.id === evt.task_id
+        const isCompletion = evt.id === taskId
         parts[idx] = {
           ...part,
-          id: isCompletion ? part.id : evt.task_id,
+          id: isCompletion ? part.id : taskId,
           status: isCompletion ? 'done' : part.status,
           content: (part.content || '') + (isCompletion ? '\n--- result ---\n' : '\n') + (evt.content ?? ''),
         }
@@ -110,7 +127,7 @@ export function reduceStreamEvent(state: SessionStream, evt: SSEEvent): SessionS
       }
       // 正常 tool_call（有 ID）→ 按 ID 匹配或新建
       return updateLastAssistant(s, (msg) => {
-        const parts = [...msg.parts] as any[]
+        const parts = [...msg.parts]
         let existing = -1
         if (evt.id) {
           existing = parts.findIndex(p => p.type === 'tool_call' && p.id === evt.id)
@@ -154,6 +171,7 @@ export function reduceStreamEvent(state: SessionStream, evt: SSEEvent): SessionS
       return updateLastAssistant(s, (msg) => ({
         ...msg,
         status: 'done',
+        messageId: evt.metadata?.assistant_message_id ?? msg.messageId,
         parts: answer && !msg.parts.some((p) => p.type === 'text')
           ? [...msg.parts, { type: 'text', content: answer }]
           : msg.parts,
@@ -174,13 +192,7 @@ export function reduceStreamEvent(state: SessionStream, evt: SSEEvent): SessionS
 }
 
 /** 从后端 ThreadMessage（parts JSON 字符串）解析为前端 ChatMessage。 */
-export function parseThreadMessage(tm: {
-  id: number
-  role: string
-  parts: string
-  status: string
-  error: string
-}): ChatMessage {
+export function parseThreadMessage(tm: ThreadMessage): ChatMessage {
   let parts: MessagePart[] = []
   try {
     const parsed = JSON.parse(tm.parts)
@@ -197,8 +209,14 @@ export function parseThreadMessage(tm: {
   }
   return {
     id: String(tm.id),
+    messageId: tm.id,
+    feedback: tm.feedback,
     role: tm.role as 'user' | 'assistant',
-    parts,
+    parts: tm.status === 'failed' || tm.status === 'cancelled'
+      ? parts.map((part) => part.type === 'tool_call' && part.status === 'running'
+        ? { ...part, status: tm.status === 'cancelled' ? 'cancelled' : 'error' }
+        : part)
+      : parts,
     status: statusMap[tm.status] ?? (tm.status as ChatMessage['status']),
     error: tm.error || undefined,
   }

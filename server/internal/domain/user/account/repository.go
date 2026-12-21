@@ -11,6 +11,7 @@ import (
 	"cognik/internal/shared/model"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // UserRepo 用户数据访问。
@@ -87,12 +88,13 @@ func (r *UserRepo) Update(ctx context.Context, user *model.User) error {
 }
 
 // BatchDelete 批量删除用户。
-func (r *UserRepo) BatchDelete(ctx context.Context, ids []int64) (int64, error) {
+func (r *UserRepo) BatchDelete(ctx context.Context, ids []int64) ([]model.User, error) {
 	if len(ids) == 0 {
-		return 0, nil
+		return nil, nil
 	}
-	res := r.db.WithContext(ctx).Delete(&model.User{}, ids)
-	return res.RowsAffected, res.Error
+	var deleted []model.User
+	err := r.db.WithContext(ctx).Clauses(clause.Returning{Columns: []clause.Column{{Name: "id"}}}).Delete(&deleted, ids).Error
+	return deleted, err
 }
 
 // List 分页查询用户列表，支持关键词搜索。
@@ -171,15 +173,14 @@ func (r *UserRepo) BatchGetUserRoles(ctx context.Context, userIDs []int64) (map[
 	return result, nil
 }
 
-// CountActiveAdmins 统计除指定用户外的活跃系统管理员数量。
-func (r *UserRepo) CountActiveAdmins(ctx context.Context, excludeUserID int64) (int64, error) {
+// CountActiveAdmins 统计状态正常的系统管理员。
+func (r *UserRepo) CountActiveAdmins(ctx context.Context) (int64, error) {
 	var count int64
 	err := r.db.WithContext(ctx).Model(&model.UserRole{}).
 		Joins("JOIN users ON users.id = user_roles.user_id").
 		Joins("JOIN roles ON roles.id = user_roles.role_id").
 		Where("roles.name = ?", model.RoleNameAdmin).
-		Where("users.status = 1").
-		Where("users.id != ?", excludeUserID).
+		Where("users.status = ?", model.StatusActive).
 		Count(&count).Error
 	return count, err
 }
@@ -215,14 +216,38 @@ func (r *UserRepo) AssignRoles(ctx context.Context, userID int64, roleIDs []int6
 
 // GetUserPermissions 聚合用户所有角色的权限列表（去重）。
 func (r *UserRepo) GetUserPermissions(ctx context.Context, userID int64) ([]string, error) {
-	var roles []model.Role
-	if err := r.db.WithContext(ctx).Model(&model.Role{}).
-		Joins("JOIN user_roles ON user_roles.role_id = roles.id").
-		Where("user_roles.user_id = ?", userID).
-		Find(&roles).Error; err != nil {
+	roles, err := r.GetUserRoles(ctx, userID)
+	if err != nil {
 		return nil, err
 	}
+	return collectPermissions(roles), nil
+}
 
+// GetAccess 在同一个查询快照中读取账号状态与当前角色权限。
+func (r *UserRepo) GetAccess(ctx context.Context, userID int64, sessionID string) (int16, []string, error) {
+	var rows []struct {
+		Status     int16
+		model.Role `gorm:"embedded"`
+	}
+	if err := r.db.WithContext(ctx).Table("users").
+		Select("users.status, roles.id, roles.name, roles.permissions").
+		Joins("JOIN auth_sessions ON auth_sessions.user_id = users.id AND auth_sessions.id = ? AND auth_sessions.expires_at > now()", sessionID).
+		Joins("LEFT JOIN user_roles ON user_roles.user_id = users.id").
+		Joins("LEFT JOIN roles ON roles.id = user_roles.role_id").
+		Where("users.id = ?", userID).Scan(&rows).Error; err != nil {
+		return 0, nil, err
+	}
+	if len(rows) == 0 {
+		return 0, nil, gorm.ErrRecordNotFound
+	}
+	roles := make([]model.Role, 0, len(rows))
+	for _, row := range rows {
+		roles = append(roles, row.Role)
+	}
+	return rows[0].Status, collectPermissions(roles), nil
+}
+
+func collectPermissions(roles []model.Role) []string {
 	seen := make(map[string]struct{})
 	for _, role := range roles {
 		var perms []string
@@ -241,5 +266,5 @@ func (r *UserRepo) GetUserPermissions(ctx context.Context, userID int64) ([]stri
 	for perm := range seen {
 		result = append(result, perm)
 	}
-	return result, nil
+	return result
 }

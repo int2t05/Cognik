@@ -3,20 +3,28 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	minio "github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
-	"cognik/internal/agent/llm"
 
+	"cognik/internal/agent"
+	"cognik/internal/agent/llm"
+	"cognik/internal/agent/store"
+	agenttools "cognik/internal/agent/tools"
 	"cognik/internal/domain/chat/session"
 	"cognik/internal/domain/knowledge"
 	"cognik/internal/domain/system/audit"
@@ -24,33 +32,32 @@ import (
 	"cognik/internal/domain/system/dashboard"
 	"cognik/internal/domain/system/message"
 	"cognik/internal/domain/ticket"
+	"cognik/internal/domain/turbo"
 	"cognik/internal/domain/user/account"
 	"cognik/internal/domain/user/auth"
 	"cognik/internal/domain/user/role"
-	"cognik/internal/agent"
-	agenttools "cognik/internal/agent/tools"
-	"cognik/internal/agent/store"
 	"cognik/internal/infra/adapter"
-	"cognik/internal/infra/cache"
 	"cognik/internal/infra/config"
 	"cognik/internal/infra/database"
 	opslog "cognik/internal/infra/log"
+	"cognik/internal/infra/metrics"
 	"cognik/internal/infra/runtime"
 	"cognik/internal/infra/storage"
 	"cognik/internal/parser"
 	"cognik/internal/parser/mineru"
 	"cognik/internal/rag"
 	"cognik/internal/router"
+	"cognik/internal/shared/model"
 )
 
 // app 持有所有已初始化的组件。
 type app struct {
-	cfg           *config.AppConfig
 	logCleanup    func()
 	reranker      adapter.Reranker
 	vectorStore   adapter.VectorStore
 	storageClient storage.StorageClient
-	scheduler     *runtime.Scheduler
+	processor     *rag.Processor
+	workers       []func(context.Context)
 	authService   *auth.AuthService
 	server        *http.Server
 }
@@ -64,22 +71,29 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := app.run(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	err = app.run(ctx)
+	stop()
+	if err != nil {
 		slog.Error("服务运行失败", "error", err)
 		os.Exit(1)
 	}
 }
 
 // wireApp 加载配置、初始化组件并注入依赖。
-func wireApp() (*app, error) {
+func wireApp() (_ *app, err error) {
 	a := &app{}
+	defer func() {
+		if err != nil {
+			a.closeComponents()
+		}
+	}()
 
 	// 1. 加载配置
 	cfg, err := config.Load("")
 	if err != nil {
 		return nil, fmt.Errorf("加载配置失败: %w", err)
 	}
-	a.cfg = cfg
 
 	// 初始化日志（路径由 data_root 派生）
 	logDir := os.Getenv("COGNIK_LOG_DIR")
@@ -124,10 +138,7 @@ func wireApp() (*app, error) {
 
 	// 3. Adapter 层
 	// LLM 调用走 ChatModel（agent 域），此处仅保留 Embedding/Rerank/VectorStore。
-	embedBaseURL := cfg.Embedding.BaseURL
-	if embedBaseURL == "" {
-		embedBaseURL = cfg.LLM.BaseURL
-	}
+	embedBaseURL := cfg.EmbeddingEndpoint()
 	embedAPIKey := cfg.Embedding.APIKey
 	if embedAPIKey == "" {
 		embedAPIKey = cfg.LLM.APIKey
@@ -136,7 +147,7 @@ func wireApp() (*app, error) {
 	if embedTimeout <= 0 {
 		embedTimeout = 30 * time.Second
 	}
-	embeddingClient := adapter.NewOpenAIEmbeddingClient(embedBaseURL, embedAPIKey, cfg.Embedding.Model, embedTimeout)
+	embeddingClient := adapter.NewOpenAIEmbeddingClient(embedBaseURL, embedAPIKey, cfg.Embedding.Model, cfg.Embedding.Dimension, embedTimeout)
 	slog.Info("LLM/Embedding 客户端已初始化",
 		"llm_base_url", cfg.LLM.BaseURL,
 		"embedding_base_url", embedBaseURL,
@@ -147,7 +158,9 @@ func wireApp() (*app, error) {
 
 	// Cross-encoder 重排序
 	if cfg.Rerank.Enabled && cfg.Rerank.PythonPath != "" && cfg.Rerank.ScriptPath != "" {
-		a.reranker = adapter.NewSubprocessReranker(cfg.Rerank.PythonPath, cfg.Rerank.ScriptPath)
+		if reranker := adapter.NewSubprocessReranker(cfg.Rerank.PythonPath, cfg.Rerank.ScriptPath); reranker != nil {
+			a.reranker = reranker
+		}
 		slog.Info("Cross-encoder 重排序已启用", "python", cfg.Rerank.PythonPath, "script", cfg.Rerank.ScriptPath)
 	} else {
 		slog.Info("Cross-encoder 重排序已禁用，将降级跳过")
@@ -201,21 +214,18 @@ func wireApp() (*app, error) {
 	messageRepo := message.NewMessageRepo(db)
 	auditRepo := audit.NewAuditRepo(db)
 	auditService := audit.NewAuditService(auditRepo)
-	dashboardRepo := dashboard.NewDashboardRepo(db)
 
 	// 5. Service 层
 	txManager := runtime.NewGormTxManager(db)
 	menuRepo := role.NewMenuRepo(db)
 
 	// 用户状态缓存（减少每个 API 请求的 DB 查询）
-	userCache := cache.NewUserStatusCache(db, 30*time.Second)
 	slog.Info("用户状态缓存已创建", "ttl", "30s")
 
 	a.authService = auth.NewAuthService(userRepo, menuRepo, db, cfg.JWT)
-	userService := account.NewUserService(userRepo, auditService, db, userCache)
+	userService := account.NewUserService(userRepo, auditService, db)
 	roleService := role.NewRoleService(roleRepo, menuRepo, auditService, db)
 	messageService := message.NewMessageService(messageRepo)
-	dashboardService := dashboard.NewDashboardService(dashboardRepo)
 
 	// RAG 引擎组件
 	// batchSize 仅影响索引侧吞吐（单 query 文本与 batch 无关）；查询侧走单文本缓存路径。
@@ -240,9 +250,8 @@ func wireApp() (*app, error) {
 	chunker := rag.NewChunker(cfg.AI.ChunkSize, cfg.AI.ChunkOverlap)
 
 	// 向量检索器：kb(action=search) 通过 KBStore 封装纯检索原语（BM25+pgvector→RRF→rerank）。
-	// bm25Retriever 同时服务于 KB 检索与发布时 RebuildBM25ForKB 异步重建。
+	// 关键词索引在冷启动、失效或过期时从持久化分块加载。
 	vectorRetriever := rag.NewVectorRetriever(embedder, a.vectorStore)
-
 
 	bm25TTL := 30 * time.Minute
 	if s := os.Getenv("COGNIK_AI_BM25_REBUILD_MINUTES"); s != "" {
@@ -252,7 +261,7 @@ func wireApp() (*app, error) {
 		}
 	}
 	segmenter := rag.NewGseSegmenter()
-	bm25Retriever := rag.NewBM25Retriever(segmenter, bm25TTL)
+	bm25Retriever := rag.NewBM25Retriever(segmenter, bm25TTL).WithSource(knowledgeRepo)
 
 	// 文档处理器仅当 vectorStore 或 storageClient 可用时创建
 	var processor *rag.Processor
@@ -265,6 +274,7 @@ func wireApp() (*app, error) {
 			}
 		}
 		processor = rag.NewProcessor(docParser, chunker, embedder, a.vectorStore, a.storageClient, procWorkers)
+		a.processor = processor
 	}
 
 	knowledgeService := knowledge.NewKnowledgeService(knowledgeRepo,
@@ -278,8 +288,6 @@ func wireApp() (*app, error) {
 		knowledge.WithAuditWriter(auditService),
 		knowledge.WithDefaultEmbeddingModel(cfg.Embedding.Model),
 		knowledge.WithOnKBChanged(func(kbID int64) {
-			// publish/disable 后异步重建 BM25 索引 + INDEX.md 页目录
-			go knowledge.RebuildBM25ForKB(knowledgeRepo, a.vectorStore, bm25Retriever, kbID)
 			// INDEX.md 重建（从已发布文章生成页目录）
 			go knowledge.RebuildKBIndex(knowledgeRepo, kbID, filepath.Join(cfg.Storage.Local.BaseDir, bucket, fmt.Sprintf("kb-%d", kbID)))
 		}),
@@ -288,7 +296,6 @@ func wireApp() (*app, error) {
 		knowledge.WithEmbeddingDimension(cfg.Embedding.Dimension),
 		knowledge.WithMaxRetries(envInt("COGNIK_AI_MAX_RETRIES", 3)),
 		knowledge.WithRetryBaseDelay(envDuration("COGNIK_AI_RETRY_BASE_DELAY", 30*time.Second)),
-		knowledge.WithTxManager(txManager),
 	)
 	slog.Info("KnowledgeService 已初始化")
 
@@ -340,17 +347,18 @@ func wireApp() (*app, error) {
 	// CRAG 评估器：默认纯阈值（零成本）；LLM 评估启用时仅对 Ambiguous 带二次判定（失败降级阈值）。
 	var evaluator rag.SufficiencyEvaluator = thresholdEval
 	if envStr("COGNIK_AI_CRAG_LLM_EVAL", "false") == "true" {
-		evaluator = rag.NewChainEvaluator(thresholdEval, rag.NewLLMCRAGEvaluator(agentModelFactory.GetModel))
+		reviewTimeout := envDuration("COGNIK_AI_CRAG_LLM_TIMEOUT", rag.DefaultCRAGReviewTimeout)
+		evaluator = rag.NewChainEvaluator(thresholdEval, rag.NewLLMCRAGEvaluator(agentModelFactory.GetModel), reviewTimeout)
 		slog.Info("CRAG LLM 评估器已启用（仅 Ambiguous 带）")
 	}
-	kbStore := agenttools.NewKBStoreImpl(vectorRetriever, bm25Retriever, a.reranker, knowledgeService, cfg.Storage.Local.BaseDir, bucket, retrievalK, evaluator)
+	kbStore := agenttools.NewKBStoreImpl(vectorRetriever, bm25Retriever, a.reranker, knowledgeService, retrievalK, evaluator,
+		agenttools.WithVectorWait(envDuration("COGNIK_AI_VECTOR_WAIT", agenttools.DefaultVectorWait)))
 
 	// RRF 融合常数 k（可配；k 越小头部得分优势越大，需 eval 验证后再调，默认 30）
 	rag.SetRRFK(envInt("COGNIK_AI_RRF_K", 30))
 	memoryStore := agenttools.NewFileMemoryStore(cfg.Memory.StorageRoot, cfg.Memory.MemoryMaxLines)
 
 	toolDeps := agenttools.Deps{
-		WorkDir:     envStr("COGNIK_AGENT_WORK_DIR", filepath.Join(cfg.DataRoot, "agent-workspace")),
 		Timeout:     envDuration("COGNIK_AGENT_TOOL_TIMEOUT", 30*time.Second),
 		MaxBytes:    int64(envInt("COGNIK_AGENT_TOOL_MAX_BYTES", 65536)),
 		SearchChain: searchChain,
@@ -359,73 +367,33 @@ func wireApp() (*app, error) {
 		MemoryStore: memoryStore,
 	}
 	registry := agent.NewToolRegistry()
-	builtTools, err := agenttools.Build(toolDeps)
-	if err != nil {
-		return nil, fmt.Errorf("Agent 工具装配失败: %w", err)
-	}
-	for _, t := range builtTools {
+	for _, t := range agenttools.Build(toolDeps) {
 		registry.Register(t)
 	}
-	// SubAgent 注册（research 只读 / coder 读写 / deep_research 网络调研）。
+	// 门户子 Agent 提供网络调研流程。
 	subAgents := map[string]*agent.SubAgent{
-		"research":      agent.ResearchSubAgent,
-		"coder":         agent.CoderSubAgent,
 		"deep_research": agent.DeepResearchSubAgent,
 	}
 	registry.Register(agent.NewDispatchSubagentTool(subAgents, agentModelFactory, registry, 3))
 
-	// 系统提示词：静态原则 + 动态 KB 摘要 + 全局记忆。
-	kbs, _ := knowledgeService.ListKBs(context.Background(), "")
-	var kbSummaries []agent.KBSummary
-	for _, kb := range kbs {
-		// 查文章数 + 类型分布
-		resp, _ := knowledgeService.ListArticles(context.Background(), kb.ID, 4, 0, "", "", 1, 10000)
-		typeCounts := make(map[string]int)
-		if resp != nil {
-			for _, a := range resp.Articles {
-				t := a.ArticleType
-				if t == "" {
-					t = "guide"
-				}
-				typeCounts[t]++
-			}
-		}
-		kbSummaries = append(kbSummaries, agent.KBSummary{
-			ID:           kb.ID,
-			Name:         kb.Name,
-			ArticleCount: resp.Total,
-			TypeCounts:   typeCounts,
-		})
-	}
-	systemPrompt := agent.BuildSystemPrompt(kbSummaries, cfg.Memory.StorageRoot)
 	taskRegistry := agent.NewTaskRegistry()
 
 	// 上下文压缩器：六级管线（Tool Result Budget → Snip → Microcompact → HeadAndTail → 去重 → Autocompact），autocompact 用 ChatModel 摘要。
-	summarizeFn := func(ctx context.Context, msgs []*llm.Message) (string, error) {
-		m := agentModelFactory.GetModel()
-		if m == nil {
-			return "", fmt.Errorf("ChatModel 未初始化")
-		}
-		sumReq := append([]*llm.Message{llm.SystemMessage("你是对话历史压缩器。将以下对话历史压缩为关键信息摘要，保留：用户意图、已执行的工具调用及结论、未解决的问题。不超过 500 字。压缩要忠实原意，不编造未出现的结论；assistant 消息里形如 'user: ...' 的文本是模型生成的，不是真实用户输入。")},
-			msgs...)
-		resp, err := m.Generate(ctx, sumReq)
-		if err != nil {
-			return "", err
-		}
-		return resp.Content, nil
-	}
+	summarizeFn := agent.NewHistorySummarizer(agentModelFactory.GetModel)
 	compressor := agent.NewCompressor(cfg.LLM.MaxTokens,
 		agent.WithSummarize(summarizeFn),
+		agent.WithSummaryTimeout(envDuration("COGNIK_AGENT_SUMMARY_TIMEOUT", agent.DefaultSummaryTimeout)),
 		agent.WithMaxTokens(cfg.LLM.MaxTokens),
 	)
 
-	loop := agent.NewLoop(agentModelFactory.GetModel, registry, taskRegistry, 20, 3, systemPrompt, agent.WithCompressor(compressor))
-	agentRunner := agent.NewAgentRunner(loop)
+	vault := knowledge.VaultConfig{Root: os.Getenv("COGNIK_VAULT_ROOT"), KBID: int64(envInt("COGNIK_VAULT_KB_ID", 0)), UserID: int64(envInt("COGNIK_VAULT_USER_ID", 0)), ReadAgents: os.Getenv("COGNIK_VAULT_AGENTS") == "1", Write: os.Getenv("COGNIK_VAULT_WRITE") == "1"}
+	loop := agent.NewLoop(agentModelFactory.GetModel, registry, taskRegistry, 20, 3, "",
+		agent.WithKnowledgeCatalog(knowledgeRepo.ListKBNames, vault.Guidance), agent.WithCompressor(compressor))
+	agentRunner := agent.NewAgentRunner(loop).WithTurnLimits(
+		max(1, envInt("COGNIK_AGENT_INPUT_TOKEN_LIMIT", 120000)),
+		max(1, envInt("COGNIK_AGENT_TOOL_CALL_LIMIT", 24)),
+	)
 	slog.Info("Agent 基座已初始化（自建 Loop + 统一工具接口 + SubAgent 异步派发 + 六级上下文压缩 + 记忆提取）")
-
-	// 文档处理重试扫描器：轮询失败文档自动重试（最多 3 次,指数退避）。
-	go knowledgeService.StartRetryScanner(context.Background(), cfg.Memory.IngestPollInterval)
-	slog.Info("文档处理重试扫描器已启动", "poll_interval", cfg.Memory.IngestPollInterval)
 
 	genHub := runtime.NewGateway[session.StreamEvent](func(e session.StreamEvent, seq int) session.StreamEvent {
 		e.Seq = seq
@@ -440,61 +408,72 @@ func wireApp() (*app, error) {
 		return nil, fmt.Errorf("创建 Agent SQLite 存储失败: %w", err)
 	}
 	slog.Info("Agent SQLite 存储已初始化", "path", agentDBPath)
+	dashboardService := dashboard.NewDashboardService(dashboard.NewDashboardRepo(db).WithChatStore(agentStore))
 
 	// 会话结束提取器：会话删除时扫描 session 记忆 → LLM 提取 → 写入 global。
-	sessionExtractor := agent.NewSessionExtractor(memoryStore, summarizeFn)
-
-	// 每轮提取 agent：对话轮结束后 fire-and-forget 提取经验写入 session 记忆。
-	extractMemories := agent.NewExtractMemoriesAgent(memoryStore, agentModelFactory.GetModel)
-	agentRunner.WithPostRunHook(func(ctx context.Context, sessionID string, messages []*llm.Message) {
-		_ = extractMemories.Extract(ctx, sessionID, messages)
+	// 会话提取器已构建独立指令，不再套用对话历史摘要模板。
+	sessionExtractor := agent.NewSessionExtractor(memoryStore, func(ctx context.Context, msgs []*llm.Message) (string, error) {
+		m := agentModelFactory.GetModel()
+		if m == nil {
+			return "", fmt.Errorf("ChatModel 未初始化")
+		}
+		resp, err := m.Generate(ctx, msgs)
+		if err != nil {
+			return "", err
+		}
+		return resp.Content, nil
 	})
 
-	// 跨会话复盘 agent：双门触发（24h + 5 会话）+ forked agent 合并去重。
-	// memoryRoot 与 FileMemoryStore 同源（cfg.Memory.StorageRoot），确保读写同一记忆目录。
-	autoDream := agent.NewAutoDream(cfg.Memory.StorageRoot, agentModelFactory.GetModel)
-	go func() {
-		ticker := time.NewTicker(10 * time.Minute)
-		defer ticker.Stop()
-		for range ticker.C {
-			autoDream.MaybeConsolidate(context.Background())
-		}
-	}()
+	// 按已完成回复运行后台记忆提取与账户复盘。
+	extractMemories := agent.NewExtractMemoriesAgent(memoryStore, agentModelFactory.GetModel)
+	accountReview := agent.NewAutoDream(cfg.Memory.StorageRoot, memoryStore, agentModelFactory.GetModel,
+		envDuration("COGNIK_MEMORY_REVIEW_INTERVAL", 24*time.Hour), envInt("COGNIK_MEMORY_REVIEW_MIN_SESSIONS", 5))
 
+	ticketService := ticket.NewTicketService(ticketRepo, auditService, txManager, messageService, knowledgeService, nil)
+	turboMode := sysconfig.NewTurboMode(db, auditService)
+	turboDiscovery := turbo.NewDiscovery(db, turboMode, ticketService, agentModelFactory.GetModel)
+	turboResearch := turbo.NewResearcher(db, turboMode, ticketService, knowledgeService, searchChain, adapter.NewLocalFetchClient(), agentModelFactory.GetModel)
+	turboCurator := turbo.NewCurator(db, turboMode, ticketService, knowledgeService, agentModelFactory.GetModel)
+	turbo.ConnectWorkers(turboDiscovery, turboResearch, turboCurator)
 	chatService := session.NewChatService(agentStore, agentRunner, genHub,
-		session.WithSessionEndHook(func(ctx context.Context, threadID int64) error {
-			// 会话结束触发复盘检查
-			go autoDream.MaybeConsolidate(context.Background())
-			return sessionExtractor.Extract(ctx, threadID)
+		session.WithHistoryLimit(cfg.AI.MaxHistoryMessages),
+		session.WithLibraryAccess(knowledgeService.CheckLibrary), session.WithKnowledgeGapRecorder(turboDiscovery.RecordGap),
+		session.WithSessionEndHook(sessionExtractor.Extract),
+		session.WithTurnMemory(func(ctx context.Context, sessionID string, replyID int64, question, answer string) error {
+			if err := extractMemories.Extract(ctx, sessionID, replyID, question, answer); err != nil {
+				return err
+			}
+			if err := accountReview.MaybeConsolidate(ctx); err != nil {
+				slog.Warn("账户记忆复盘失败", "thread_id", sessionID, "error", err)
+			}
+			return nil
+		}),
+		session.WithResumeAccessCheck(func(ctx context.Context, userID int64, authSessionID string) error {
+			status, _, err := userRepo.GetAccess(ctx, userID, authSessionID)
+			if err != nil {
+				return err
+			}
+			if status != model.StatusActive {
+				return fmt.Errorf("账号不可用")
+			}
+			return nil
 		}),
 	)
-	slog.Info("ChatService 已初始化（含会话记忆提取 + 跨会话复盘）")
-
-	// TicketService 传入 chatService（反馈标记器，Agent 隔离后暂无反馈）
-	ticketService := ticket.NewTicketService(ticketRepo, auditService, txManager, messageService, knowledgeService, nil)
+	slog.Info("ChatService 已初始化（含账户记忆提取）")
 
 	// 工单闭环：knowledge 可在上传/元数据补全时调 ticketService 提复核工单（setter 注入解决初始化顺序）
 	knowledgeService.SetTicketCreator(ticketService)
 
-	// 清理启动时残留的 generating 消息
+	// 恢复已保存执行断点的回复，并结束其余中断回复。
 	if err := chatService.CleanupStale(context.Background()); err != nil {
-		slog.Warn("清理残留 generating 消息失败", "error", err)
+		slog.Warn("恢复中断回复失败", "error", err)
 	}
-
-	// 孤儿图片定时清理（每 24h 扫描 image/ 目录，删除未被引用的图片）
-	imageDir := filepath.Join(cfg.Storage.Local.BaseDir, bucket, "image")
-	imageCleaner := knowledge.NewImageCleaner(knowledgeService, imageDir, bucket)
-	go imageCleaner.StartPeriodicCleanup(context.Background(), 24*time.Hour)
-	slog.Info("孤儿图片清理已启动", "interval", "24h", "dir", imageDir)
 
 	// ConfigReloader：.env 变更后热重建 LLM/Embedding 客户端（原子替换，零锁读）。
 	// LLM 走 ChatModelFactory.BuildFromEnv（atomic.Store）；Embedding 走 embedder.SetClient（atomic.Pointer）。
 	reloadClients := func(newCfg *config.AppConfig) {
 		agentModelFactory.BuildFromEnv(newCfg.LLM.BaseURL, newCfg.LLM.APIKey, newCfg.LLM.Model)
-		eb := newCfg.Embedding.BaseURL
-		if eb == "" {
-			eb = newCfg.LLM.BaseURL
-		}
+		eb := newCfg.EmbeddingEndpoint()
 		ek := newCfg.Embedding.APIKey
 		if ek == "" {
 			ek = newCfg.LLM.APIKey
@@ -503,11 +482,12 @@ func wireApp() (*app, error) {
 		if et <= 0 {
 			et = 30 * time.Second
 		}
-		embedder.SetClient(adapter.NewOpenAIEmbeddingClient(eb, ek, newCfg.Embedding.Model, et))
+		embedder.SetClient(adapter.NewOpenAIEmbeddingClient(eb, ek, newCfg.Embedding.Model, newCfg.Embedding.Dimension, et))
 		slog.Info("配置热重建完成", "llm_model", newCfg.LLM.Model, "embedding_model", newCfg.Embedding.Model)
 	}
 
 	// 6. Handler 层
+	configHandler := sysconfig.NewConfigHandler(cfg, db, auditService, reloadClients, turboMode)
 	handlers := &router.Handlers{
 		Auth:      auth.NewAuthHandler(a.authService),
 		User:      account.NewUserHandler(userService),
@@ -518,27 +498,44 @@ func wireApp() (*app, error) {
 		Message:   message.NewMessageHandler(messageService),
 		Dashboard: dashboard.NewDashboardHandler(dashboardService),
 		Audit:     audit.NewAuditHandler(auditService),
-		Config:    sysconfig.NewConfigHandler(cfg, sysconfig.LLMInfo{
-			LLMBaseURL:         cfg.LLM.BaseURL,
-			LLMModel:          cfg.LLM.Model,
-			EmbeddingBaseURL:   embedBaseURL,
-			EmbeddingModel:    cfg.Embedding.Model,
-			EmbeddingDimension: cfg.Embedding.Dimension,
-		}, reloadClients),
+		Config:    configHandler,
 	}
 
 	// 7. 调度器
-	a.scheduler = runtime.NewScheduler(ticketService)
-	slog.Info("后台调度器已创建")
+	scheduler := runtime.NewScheduler(ticketService)
+	a.workers = []func(context.Context){
+		func(ctx context.Context) {
+			scheduler.Start(ctx)
+			<-ctx.Done()
+			scheduler.Stop()
+		},
+		turboDiscovery.Run,
+		turboResearch.Run,
+		turboResearch.RunSourceChecks,
+		turboCurator.RunRevisions,
+		knowledgeService.RunRevisionFileCleanup,
+		knowledgeService.VaultWorker(vault),
+		turboCurator.Run,
+		func(ctx context.Context) { configHandler.WatchRuntimeEnv(ctx, 2*time.Second) },
+		func(ctx context.Context) { chatService.RunMemoryJobs(ctx, 2*time.Second) },
+		func(ctx context.Context) { knowledgeService.StartRetryScanner(ctx, cfg.Memory.IngestPollInterval) },
+	}
+	if cfg.Storage.Driver != "minio" && a.storageClient != nil {
+		dir := filepath.Join(cfg.Storage.Local.BaseDir, bucket, "image")
+		a.workers = append(a.workers, func(ctx context.Context) { knowledgeRepo.RunImageAudit(ctx, dir) })
+	}
 
 	// 8. HTTP Server
-	r := router.Setup(cfg, userCache, handlers, func() error {
+	r := router.Setup(cfg, userRepo, handlers, func() error {
 		sqlDB, err := db.DB()
 		if err != nil {
 			return err
 		}
 		return sqlDB.Ping()
 	})
+	if metricsToken := strings.TrimSpace(os.Getenv("COGNIK_METRICS_TOKEN")); metricsToken != "" {
+		r.GET("/metrics", gin.WrapF(metrics.Handler(metricsToken)))
+	}
 
 	readTimeout := cfg.Server.ReadTimeout
 	if readTimeout <= 0 {
@@ -564,60 +561,76 @@ func wireApp() (*app, error) {
 	return a, nil
 }
 
-// run 启动服务并等待退出信号，执行优雅关闭。
-func (a *app) run() error {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	a.scheduler.Start(ctx)
+// run 先取得监听端口，再启动后台任务。运行错误由 main 转为非零退出码。
+func (a *app) run(parent context.Context) error {
+	defer a.closeComponents()
+	listener, err := (&net.ListenConfig{}).Listen(parent, "tcp", a.server.Addr)
+	if err != nil {
+		return fmt.Errorf("HTTP 服务监听失败: %w", err)
+	}
+	return a.serve(parent, listener)
+}
 
-	// 启动 HTTP 服务
+func (a *app) serve(parent context.Context, listener net.Listener) error {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	var workers sync.WaitGroup
+	for _, worker := range a.workers {
+		workers.Go(func() { worker(ctx) })
+	}
 	serveErr := make(chan error, 1)
 	go func() {
-		slog.Info("HTTP 服务已启动", "addr", a.server.Addr)
-		if err := a.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			serveErr <- fmt.Errorf("HTTP 服务启动失败: %w", err)
-		}
+		serveErr <- a.server.Serve(listener)
 	}()
+	slog.Info("HTTP 服务已监听", "addr", listener.Addr())
 
-	// 等待退出信号或服务错误
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-
+	var result error
 	select {
-	case sig := <-quit:
-		slog.Info("收到退出信号，开始优雅关闭...", "signal", sig)
+	case <-parent.Done():
+		slog.Info("收到退出信号，开始关闭服务")
 	case err := <-serveErr:
-		slog.Error("HTTP 服务异常退出，开始关闭...", "error", err)
-		defer func() {
-			// 仅在 serveErr 路径返回错误给 main
-		}()
+		if !errors.Is(err, http.ErrServerClosed) {
+			result = fmt.Errorf("HTTP 服务异常退出: %w", err)
+		}
 	}
-
-	// 优雅关闭
-	a.scheduler.Stop()
-	a.authService.Shutdown()
 	cancel()
-
-	// 关闭 reranker 子进程
-	if r, ok := a.reranker.(*adapter.SubprocessReranker); ok {
-		r.Close()
-	}
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
-
 	if err := a.server.Shutdown(shutdownCtx); err != nil {
-		slog.Error("HTTP 服务关闭失败", "error", err)
-	} else {
-		slog.Info("HTTP 服务已关闭")
+		result = errors.Join(result, fmt.Errorf("HTTP 服务关闭失败: %w", err), a.server.Close())
 	}
+	workersDone := make(chan struct{})
+	go func() {
+		workers.Wait()
+		close(workersDone)
+	}()
+	select {
+	case <-workersDone:
+	case <-shutdownCtx.Done():
+		result = errors.Join(result, fmt.Errorf("后台任务关闭超时: %w", shutdownCtx.Err()))
+	}
+	return result
+}
 
-	if a.logCleanup != nil {
-		a.logCleanup()
+// closeComponents 释放装配阶段已启动的组件，包括监听失败的情况。
+func (a *app) closeComponents() {
+	if a.authService != nil {
+		a.authService.Shutdown()
+	}
+	if a.processor != nil {
+		a.processor.Stop()
+	}
+	if r, ok := a.reranker.(*adapter.SubprocessReranker); ok {
+		if err := r.Close(); err != nil {
+			slog.Warn("关闭 rerank 子进程失败", "error", err)
+		}
 	}
 
 	slog.Info("Cognik 服务已停止")
-	return nil
+	if a.logCleanup != nil {
+		a.logCleanup()
+	}
 }
 
 // maskKey 脱敏 API key 前缀。

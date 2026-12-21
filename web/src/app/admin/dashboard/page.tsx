@@ -67,7 +67,9 @@ export default function DashboardPage() {
 
   const cardValue = (key: string): string | number => {
     if (!stats) return '—';
-    if (key === 'avg_confidence') return formatPercent(stats.avg_confidence ?? null);
+    if (key === 'avg_confidence') {
+      return stats.avg_confidence == null ? t('dashboard.noRetrievalSamples') : formatPercent(stats.avg_confidence);
+    }
     const v = stats[key as keyof typeof stats];
     return v ?? '—';
   };

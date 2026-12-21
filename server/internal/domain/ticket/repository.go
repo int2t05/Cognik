@@ -11,6 +11,7 @@ import (
 	"cognik/internal/shared/pkg/dbutil"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // TicketRepo 工单数据访问
@@ -59,17 +60,29 @@ func (r *TicketRepo) BatchDelete(ctx context.Context, ids []int64) (int64, error
 	return res.RowsAffected, res.Error
 }
 
-// Update 更新工单全部字段。
-func (r *TicketRepo) Update(ctx context.Context, ticket *model.Ticket) error {
-	return r.db.WithContext(ctx).Save(ticket).Error
+// Update 核对编辑时读取的状态，防止调研刚关联草稿或另一人改题后仍按旧快照提交。
+func (r *TicketRepo) Update(ctx context.Context, before *model.Ticket, fields map[string]any) (int64, error) {
+	query := r.db.WithContext(ctx).Model(&model.Ticket{}).
+		Where("id = ? AND user_id = ? AND status = ?", before.ID, before.UserID, before.Status)
+	if before.Source == model.TicketSourceTurbo {
+		query = query.Where("title = ? AND description = ? AND related_article_id IS NOT DISTINCT FROM ? AND turbo_claim = ? AND turbo_review = ?",
+			before.Title, before.Description, before.RelatedArticleID, before.TurboClaim, before.TurboReview)
+	}
+	res := query.Updates(fields)
+	return res.RowsAffected, res.Error
 }
 
-// UpdateStatus 以 CAS 方式更新工单状态。
-func (r *TicketRepo) UpdateStatus(ctx context.Context, id int64, expectedStatus, newStatus int) (int64, error) {
-	result := r.db.WithContext(ctx).Model(&model.Ticket{}).
-		Where("id = ? AND status = ?", id, expectedStatus).
-		Update("status", newStatus)
-	return result.RowsAffected, result.Error
+// UpdateStatus 人工变更状态时同步作废代理租约，补充后仍由人工处理。
+func (r *TicketRepo) UpdateStatus(ctx context.Context, before *model.Ticket, newStatus int16) (int64, error) {
+	fields := map[string]any{"status": newStatus}
+	if before.Source == model.TicketSourceTurbo {
+		fields["turbo_claim"] = ""
+		fields["turbo_ready_at"] = nil
+		if newStatus == model.TicketStatusNeedSupplement || newStatus == model.TicketStatusProcessing {
+			fields["turbo_review"] = "needs_attention"
+		}
+	}
+	return r.Update(ctx, before, fields)
 }
 
 // IncrementSupplementCount 原子自增补充信息计数（WHERE supplement_count < 3，SQL 级 CAS）。
@@ -152,15 +165,18 @@ func (r *TicketRepo) ListAll(ctx context.Context, status int, page, pageSize int
 	return tickets, total, nil
 }
 
+// activeTicketStatuses 是仍可关闭或发送超时提醒的工单状态。
+var activeTicketStatuses = []int16{model.TicketStatusPending, model.TicketStatusProcessing, model.TicketStatusNeedSupplement}
+
 // AutoCloseTickets 原子关闭超期工单并返回被关闭的 ticket ID 列表。
 func (r *TicketRepo) AutoCloseTickets(ctx context.Context, olderThan time.Time) ([]int64, error) {
 	var ids []int64
 	err := r.db.WithContext(ctx).Raw(
 		`UPDATE tickets SET status = ?, updated_at = NOW()
-		 WHERE status IN (?,?,?) AND created_at < ?
+		 WHERE status IN ? AND created_at < ?
 		 RETURNING id`,
 		model.TicketStatusClosed,
-		model.TicketStatusPending, model.TicketStatusProcessing, model.TicketStatusNeedSupplement,
+		activeTicketStatuses,
 		olderThan,
 	).Scan(&ids).Error
 	if err != nil {
@@ -169,17 +185,25 @@ func (r *TicketRepo) AutoCloseTickets(ctx context.Context, olderThan time.Time) 
 	return ids, nil
 }
 
-// ListOverdue 查询已超时但仍未完结的工单（deadline_at 早于 now，状态非 closed/resolved）。
-func (r *TicketRepo) ListOverdue(ctx context.Context, now time.Time) ([]model.Ticket, error) {
-	var tickets []model.Ticket
-	err := r.db.WithContext(ctx).
-		Where("deadline_at IS NOT NULL AND deadline_at < ? AND status NOT IN (?, ?)", now,
-			model.TicketStatusClosed, model.TicketStatusResolved).
-		Find(&tickets).Error
-	if err != nil {
-		return nil, err
-	}
-	return tickets, nil
+// overdueQuery 选择当前时限已过且尚未提醒的工单。
+func (r *TicketRepo) overdueQuery(ctx context.Context, now time.Time) *gorm.DB {
+	return r.db.WithContext(ctx).
+		Where("deadline_at < ? AND status IN ?", now, activeTicketStatuses).
+		Where("overdue_notified_deadline IS DISTINCT FROM deadline_at")
+}
+
+func (r *TicketRepo) listOverdueIDs(ctx context.Context, now time.Time) ([]int64, error) {
+	var ids []int64
+	err := r.overdueQuery(ctx, now).Model(&model.Ticket{}).Pluck("id", &ids).Error
+	return ids, err
+}
+
+// claimOverdue 重新检查资格并锁定本次时限，标记随通知事务一起提交。
+func (r *TicketRepo) claimOverdue(ctx context.Context, id int64, now time.Time) (model.Ticket, bool, error) {
+	var ticket model.Ticket
+	res := r.overdueQuery(ctx, now).Model(&ticket).Where("id = ?", id).
+		Clauses(clause.Returning{}).UpdateColumn("overdue_notified_deadline", gorm.Expr("deadline_at"))
+	return ticket, res.RowsAffected > 0, res.Error
 }
 
 // =============================================================================

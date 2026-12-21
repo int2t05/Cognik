@@ -25,7 +25,7 @@ export function useChatSessions({ token }: UseChatSessionsOptions) {
 
   // 线程列表
   const { data: threads, isLoading: threadsLoading, mutate: mutateThreads } = useSWR(
-    'threads',
+    token ? ['threads', token] : null,
     () => listThreads(),
     { revalidateOnFocus: false },
   );
@@ -34,7 +34,6 @@ export function useChatSessions({ token }: UseChatSessionsOptions) {
     const sid = searchParams.get('sid');
     return sid ? Number(sid) : null;
   });
-  const [loadingSession, setLoadingSession] = useState(false);
   const sessionIdRef = useRef<number | null>(sessionId);
 
   useEffect(() => { sessionIdRef.current = sessionId; }, [sessionId]);
@@ -72,34 +71,30 @@ export function useChatSessions({ token }: UseChatSessionsOptions) {
     store.setToken(token);
   }, [token, store]);
 
-  // 加载线程详情（进入会话时）
+  // 等待令牌恢复后再加载线程，按会话与令牌隔离请求状态。
+  const { data: detail, isLoading: loadingSession } = useSWR(
+    token && sessionId && !threadsLoading && !store.getStream(sessionId)?.messages.length
+      ? ['thread-detail', sessionId, token] as const
+      : null,
+    ([, id]) => getThreadDetail(id),
+    { revalidateOnFocus: false },
+  );
+
+  // 避免历史详情覆盖已开始接收的流式消息。
   useEffect(() => {
-    if (!sessionId || threadsLoading) return;
-    // token 未就绪时不加载（刷新后 token 从 localStorage 异步恢复，避免 401 误清 sessionId）
-    if (!token) return;
-    // 如果 stream 已有消息，不重复加载
+    if (!detail || !sessionId || !token || sessionIdRef.current !== sessionId) return;
     if (store.getStream(sessionId)?.messages.length) return;
+    const messages = detail.messages.map(parseThreadMessage);
+    store.setMessages(sessionId, messages);
+    const last = messages.at(-1);
+    if (last?.role === 'assistant' && last.status === 'streaming' && last.messageId) {
+      store.resume(sessionId, last.messageId, token);
+    }
+  }, [detail, sessionId, store, token]);
 
-    setLoadingSession(true);
-    getThreadDetail(sessionId).then((detail) => {
-      if (sessionIdRef.current !== sessionId) return;
-      const msgs = detail.messages.map(parseThreadMessage);
-      store.setMessages(sessionId, msgs);
-      // 检查是否有进行中的生成
-      const last = msgs[msgs.length - 1];
-      if (last?.role === 'assistant' && last.status === 'streaming') {
-        store.resume(sessionId, 0, token || '');
-      }
-    }).catch(() => {
-      // 加载失败不清空 sessionId（可能是 token 未就绪或网络暂时错误，用户可重试）
-    }).finally(() => {
-      if (sessionIdRef.current === sessionId) setLoadingSession(false);
-    });
-  }, [sessionId, threadsLoading, store, token]);
-
-  const createNewSession = useCallback(async (title?: string) => {
+  const createNewSession = useCallback(async (title?: string, libraryId = 0) => {
     try {
-      const thread = await createThread(title);
+      const thread = await createThread(title, libraryId);
       if (!thread) return null;
       mutateThreads();
       selectSession(thread.id);
@@ -108,7 +103,7 @@ export function useChatSessions({ token }: UseChatSessionsOptions) {
       toast.error(translateError(err, t, t('chat.createSessionFailed')));
       return null;
     }
-  }, [mutateThreads, selectSession]);
+  }, [mutateThreads, selectSession, t]);
 
   const removeSession = useCallback(async (id: number) => {
     try {
@@ -121,7 +116,7 @@ export function useChatSessions({ token }: UseChatSessionsOptions) {
     } catch (err) {
       toast.error(translateError(err, t, t('chat.deleteSessionFailed')));
     }
-  }, [mutateThreads, router]);
+  }, [mutateThreads, router, t]);
 
   return {
     threads: threads ?? [],

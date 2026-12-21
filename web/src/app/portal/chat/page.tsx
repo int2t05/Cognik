@@ -2,36 +2,41 @@
 // Agent 对话页面 — 适配新 threads API + parts 模型 + 队列展示。
 
 import { useState, useCallback, useRef, useEffect } from 'react';
-import { useRouter } from 'next/navigation';
 import { useTranslations } from 'next-intl';
 import { useAuth } from '@/hooks/useAuth';
 import { useChatStreamStore, type ChatMessage } from '@/contexts/ChatStreamProvider';
+import { LibraryPanel } from './LibraryPanel';
 import { useChatSessions } from '@/hooks/useChatSessions';
 import { ChatMessage as ChatMessageComponent } from '@/components/chat/ChatMessage';
 import { ChatInput } from '@/components/chat/ChatInput';
+import { ToolTraceDialog } from '@/components/chat/ToolTraceDialog';
 import { IconButton } from '@/components/ui/icon-button';
-import { Plus, MessageSquare, Trash2, Loader2, Clock, CornerUpLeft, Pencil, PanelLeftClose, PanelLeft, AlertTriangle } from 'lucide-react';
+import { Plus, MessageSquare, Trash2, Loader2, Clock, CornerUpLeft, Pencil, PanelLeftClose, PanelLeft, AlertTriangle, ListChecks } from 'lucide-react';
 import { toast } from 'sonner';
 import { translateError } from '@/lib/api/error';
-import { updateThread } from '@/lib/api/chat';
+import { setReplyFeedback, updateThread } from '@/lib/api/chat';
+import type { Feedback } from '@/lib/types';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
+
+const emptyMessages: ChatMessage[] = [];
 
 export default function ChatPage() {
   const t = useTranslations();
   const { token } = useAuth();
-  const router = useRouter();
   const store = useChatStreamStore();
+  const { setMessageFeedback } = store;
   const { threads, threadsLoading, sessionId, selectSession, createNewSession, removeSession, mutateThreads, loadingSession } = useChatSessions({ token });
   const [input, setInput] = useState('');
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [deleteId, setDeleteId] = useState<number | null>(null);
+  const [traceThreadId, setTraceThreadId] = useState<number | null>(null);
   const messagesRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
 
   const stream = sessionId ? store.getStream(sessionId) : undefined;
-  const messages = stream?.messages ?? [];
+  const messages = stream?.messages ?? emptyMessages;
   const isStreaming = stream?.status === 'streaming';
   const queueCount = sessionId ? store.getQueueCount(sessionId) : 0;
   const queuedMessages = sessionId ? store.getQueue(sessionId) : [];
@@ -68,7 +73,7 @@ export default function ChatPage() {
       if (!sid) return;
     }
     store.send(sid, question, token || '', (err) => toast.error(err || t('chat.generationFailed')));
-  }, [input, sessionId, createNewSession, store, token]);
+  }, [input, sessionId, createNewSession, store, token, t]);
 
   const handleStop = useCallback(() => {
     if (sessionId) store.cancel(sessionId);
@@ -77,6 +82,16 @@ export default function ChatPage() {
   const handleNewChat = useCallback(() => {
     selectSession(null);
   }, [selectSession]);
+
+  const handleFeedback = useCallback(async (messageId: number, feedback: Feedback) => {
+    if (!sessionId) return;
+    try {
+      await setReplyFeedback(sessionId, messageId, feedback);
+      setMessageFeedback(sessionId, messageId, feedback);
+    } catch (err) {
+      toast.error(translateError(err, t, t('chat.feedbackFailed')));
+    }
+  }, [sessionId, setMessageFeedback, t]);
 
   const handleStartEdit = (id: number, title: string) => {
     setEditingId(id);
@@ -115,6 +130,7 @@ export default function ChatPage() {
               <PanelLeftClose size={16} />
             </IconButton>
           </div>
+          {token && <LibraryPanel key={token} token={token} start={createNewSession} />}
           <div className="flex-1 overflow-y-auto px-2">
             {threadsLoading && (
               <div className="flex items-center justify-center py-8">
@@ -144,7 +160,7 @@ export default function ChatPage() {
                     }}
                   />
                 ) : (
-                  <span className="truncate flex-1">{th.title}</span>
+                  <span className="truncate flex-1">{th.library_id ? '🔒 ' : ''}{th.title}</span>
                 )}
                 {editingId !== th.id && (
                   <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -160,16 +176,24 @@ export default function ChatPage() {
 
       {/* 主聊天区 */}
       <div className="flex-1 flex flex-col min-w-0">
-        {/* 顶栏：收起时显示展开按钮 + 当前会话名 */}
-        {!sidebarOpen && (
+        {!!threads.find(th => th.id === sessionId)?.library_id && <p className="px-4 py-2 text-xs text-center">{t('chat.restricted')}</p>}
+        {(!sidebarOpen || sessionId) && (
           <div className="flex items-center gap-2 px-4 py-2 border-b border-[var(--color-hairline)]">
-            <IconButton label={t('chat.expandSidebar')} onClick={() => setSidebarOpen(true)}>
-              <PanelLeft size={16} />
-            </IconButton>
-            {sessionId && (
+            {!sidebarOpen && (
+              <IconButton label={t('chat.expandSidebar')} onClick={() => setSidebarOpen(true)}>
+                <PanelLeft size={16} />
+              </IconButton>
+            )}
+            {!sidebarOpen && sessionId && (
               <span className="text-[13px] text-[var(--color-text-muted-48)] truncate">
                 {threads.find((th) => th.id === sessionId)?.title || t('chat.conversation')}
               </span>
+            )}
+            {sessionId && (
+              <IconButton variant="ghost" size="sm" className="ml-auto" onClick={() => setTraceThreadId(sessionId)}>
+                <ListChecks size={16} />
+                {t('chat.toolTrace')}
+              </IconButton>
             )}
           </div>
         )}
@@ -203,6 +227,7 @@ export default function ChatPage() {
                   message={msg}
                   isStreaming={isStreaming && i === messages.length - 1}
                   t={t}
+                  onFeedback={handleFeedback}
                 />
               ))
             )}
@@ -241,6 +266,10 @@ export default function ChatPage() {
           </div>
         </div>
       </div>
+
+      {traceThreadId != null && traceThreadId === sessionId && (
+        <ToolTraceDialog key={traceThreadId} threadId={traceThreadId} onClose={() => setTraceThreadId(null)} />
+      )}
 
       {/* 删除确认弹窗（复用 shadcn Dialog 组件） */}
       <Dialog open={deleteId !== null} onOpenChange={(open) => { if (!open) setDeleteId(null); }}>

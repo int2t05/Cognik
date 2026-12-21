@@ -6,12 +6,108 @@ package parser_test
 
 import (
 	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	"cognik/internal/infra/config"
+	"cognik/internal/parser"
 	"cognik/internal/parser/mineru"
+
+	"github.com/stretchr/testify/require"
 )
+
+// 使用回环服务验证上传、轮询、下载和本地降级。
+func TestMinerUCloudAndFallback(t *testing.T) {
+	original := createMinimalDocx(t)
+	archive := zipDocxFixture(t, map[string]string{"result.md": "来自云端的正文"})
+	for _, mode := range []string{"成功", "上传入口限频", "轮询请求超时", "下载请求超时"} {
+		t.Run(mode, func(t *testing.T) {
+			stalled := make(chan struct{}, 1)
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				base := "http://" + r.Host
+				waitForCancel := func() {
+					select {
+					case <-r.Context().Done():
+						stalled <- struct{}{}
+					case <-time.After(3 * time.Second):
+					}
+				}
+				switch r.Method + " " + r.URL.Path {
+				case "POST /file-urls/batch":
+					if r.Header.Get("Authorization") != "Bearer fixture" {
+						http.Error(w, "身份不符", http.StatusUnauthorized)
+						return
+					}
+					if mode == "上传入口限频" {
+						http.Error(w, "暂时限频", http.StatusTooManyRequests)
+						return
+					}
+					fmt.Fprintf(w, `{"code":0,"data":{"batch_id":"1","file_urls":["%s/upload"]}}`, base)
+				case "PUT /upload":
+					body, err := io.ReadAll(r.Body)
+					if err != nil || !bytes.Equal(body, original) || r.Header.Get("Authorization") != "" {
+						http.Error(w, "上传内容或凭据不符", http.StatusBadRequest)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				case "GET /extract-results/batch/1":
+					if mode == "轮询请求超时" {
+						waitForCancel()
+						return
+					}
+					fmt.Fprintf(w, `{"code":0,"data":{"extract_result":[{"state":"done","full_zip_url":"%s/result.zip"}]}}`, base)
+				case "GET /result.zip":
+					if mode == "下载请求超时" {
+						waitForCancel()
+						return
+					}
+					_, _ = w.Write(archive)
+				default:
+					http.NotFound(w, r)
+				}
+			})
+			api := httptest.NewServer(handler)
+			defer api.Close()
+			engine := mineru.NewEngine(config.MinerUConfig{APIKey: "fixture", Endpoint: api.URL, Timeout: 300 * time.Millisecond})
+			result, err := parser.NewParser(parser.WithMinerU(engine)).
+				ParseSizedContext(t.Context(), bytes.NewReader(original), int64(len(original)), "docx")
+			require.NoError(t, err)
+			if mode == "成功" {
+				require.Equal(t, "来自云端的正文", result.Markdown)
+				return
+			}
+			require.Contains(t, result.Markdown, "DOCX 运维文档测试内容")
+			if mode == "轮询请求超时" || mode == "下载请求超时" {
+				select {
+				case <-stalled:
+				case <-time.After(time.Second):
+					t.Fatal("截止后应取消云端请求")
+				}
+			}
+		})
+	}
+}
+
+func TestMinerUCallerCancellationStopsParsing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		cancel()
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer api.Close()
+	engine := mineru.NewEngine(config.MinerUConfig{APIKey: "fixture", Endpoint: api.URL})
+	result, err := parser.NewParser(parser.WithMinerU(engine)).ParseContext(ctx, bytes.NewReader(createMinimalDocx(t)), "docx")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, result)
+}
 
 // TestMinerU_NewEngine_NoKey 验证 API Key 为空时返回 nil（触发本地降级）。
 func TestMinerU_NewEngine_NoKey(t *testing.T) {
@@ -48,7 +144,7 @@ func TestMinerU_NewEngine_DefaultEndpoint(t *testing.T) {
 // TestMinerU_Parse_RealAPI 真实 MinerU API 调用测试。
 //
 // 仅在 MINERU_API_KEY 环境变量存在时执行，否则跳过。
-// 测试用小型 TXT 文件（模拟 .md 扩展名）验证 MinerU 解析链路。
+// 测试用合成 PDF 验证 MinerU 解析链路。
 func TestMinerU_Parse_RealAPI(t *testing.T) {
 	apiKey := os.Getenv("MINERU_API_KEY")
 	if apiKey == "" {
@@ -73,7 +169,5 @@ func TestMinerU_Parse_RealAPI(t *testing.T) {
 	if result == nil {
 		t.Fatal("MinerU 解析结果不应为 nil")
 	}
-	if result.Markdown == "" {
-		t.Error("MinerU 解析结果 Markdown 不应为空")
-	}
+	require.Contains(t, result.Markdown, "Cognik Document Parser")
 }

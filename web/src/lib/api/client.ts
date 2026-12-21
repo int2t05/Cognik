@@ -4,7 +4,7 @@
  * 由展示层 translateError 按 locale 翻译；后端侧错误（json.message）无 messageKey，原样 pass-through。
  */
 
-import type { ApiResponse, PageResponse } from './types';
+import type { PageResponse } from './types';
 import { defaultTokenGetter, clearAuth } from '@/lib/token-store';
 
 // 默认空字符串 = 相对路径，通过 Next.js rewrite 代理到后端
@@ -57,10 +57,10 @@ export class ApiError extends Error {
  * fetch 通道（rawApiRequest）与 XHR 通道（upload.ts）共享，消除重复。
  * 成功返回 data，失败抛 ApiError（后端错误原样 message，客户端错误带 messageKey）。
  */
-export function parseApiResponse(json: Record<string, unknown>): unknown {
+export function parseApiResponse(json: Record<string, unknown>, redirectOnAuthError = true): unknown {
   if (json.code !== 0) {
     // token 过期或无效 → 清除认证状态，跳转登录（避免在 login 页重定向循环）
-    if (json.code === 10001 && typeof window !== 'undefined' && !window.location.pathname.startsWith('/login')) {
+    if (redirectOnAuthError && json.code === 10001 && typeof window !== 'undefined' && !window.location.pathname.startsWith('/login')) {
       clearAuth();
       document.cookie = 'access_token=; path=/; max-age=0';
       document.cookie = 'refresh_token=; path=/; max-age=0';
@@ -106,7 +106,7 @@ async function safeResJson(res: Response): Promise<unknown> {
  * rawApiRequest 发送已认证的 API 请求，返回完整响应 JSON。
  * apiFetch 和 apiFetchPage 共享此底层调用，消除重复的请求构造逻辑。
  */
-async function rawApiRequest(url: string, options?: RequestInit): Promise<Record<string, unknown>> {
+async function rawApiRequest(url: string, options?: RequestInit, redirectOnAuthError = true): Promise<Record<string, unknown>> {
   // 当 body 为 FormData 时，交由浏览器自动设置 Content-Type 为 multipart/form-data（含 boundary），
   // 否则固定设置为 application/json（覆盖默认值或其他类型）。
   const isFormData = options?.body instanceof FormData;
@@ -130,13 +130,13 @@ async function rawApiRequest(url: string, options?: RequestInit): Promise<Record
   }
 
   const json = (await safeResJson(res)) as Record<string, unknown>;
-  parseApiResponse(json); // code!==0 或 token 过期时抛 ApiError
+  parseApiResponse(json, redirectOnAuthError);
   return json;
 }
 
 /** 通用 JSON API 调用，返回 data 字段 */
-export async function apiFetch<T>(url: string, options?: RequestInit): Promise<T> {
-  const json = await rawApiRequest(url, options);
+export async function apiFetch<T>(url: string, options?: RequestInit, redirectOnAuthError = true): Promise<T> {
+  const json = await rawApiRequest(url, options, redirectOnAuthError);
   return json.data as T;
 }
 
