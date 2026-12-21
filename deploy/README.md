@@ -2,6 +2,24 @@
 
 > 本地优先开发方案。Docker 仅用于基础设施（PostgreSQL + pgvector），后端和前端在宿主机直接运行。
 
+## 并行工作树
+
+在各自的 Git 工作树根目录使用 Node.js 24、Go 和 Docker Compose v2。以下命令只启动本地开发依赖，默认开发环境仍可用原有 Makefile。
+
+```sh
+node deploy/worktree.mjs up
+node deploy/worktree.mjs server
+# 在同一工作树另开终端，首次运行前在 web 目录执行 npm ci
+node deploy/worktree.mjs web
+# 只在该工作树的测试库执行选定回归
+node deploy/worktree.mjs test -run '^(TestWorktreeDatabasePort|TestKBToolRequiresReview|TestKBSourceLookupScope|TestPgvectorRetainsFilteredCandidates|TestAPI_Auth_LoginSuccess)$'
+```
+
+- 启动输出给出 Compose 项目、前后端端口、数据库端口、测试库和数据目录。工作树绝对路径决定项目名，目录移动后项目名会变化。PostgreSQL 由 Docker 随机分配回环端口。若前后端端口被占用，在该工作树的所有终端设置同一个 `COGNIK_WORKTREE_SLOT`（0 到 9999），然后重启服务。
+- 后端使用工作树内的 `.cognik/worktree/`，强制使用本地存储、禁用 Vault 和重排，重启会生成新的 JWT 密钥，需重新登录。模型等其余设置仍读取当前工作树的环境变量和 .env。仅在可信开发网络使用默认种子账号。
+- `test` 将 `TEST_DB_PORT` 和 `COGNIK_API_TEST_PORT` 指向该容器，使用独立的 `cognik_scope_` 前缀测试库。测试会清表。同一工作树不要同时运行两次。不要将该命令与默认 `make test` 混用。进程级 e2e、真实模型和 MinIO 验收另行配置。
+- 先在前后端终端按 Ctrl+C，再运行 `node deploy/worktree.mjs down`。只停止并移除本项目的容器与网络，保留数据库卷、本地文件、分支和工作树。重新执行 up 后需重启前后端以读取新端口。
+
 ## 目录结构
 
 ```
