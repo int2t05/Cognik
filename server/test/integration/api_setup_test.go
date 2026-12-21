@@ -181,6 +181,19 @@ type apiTestAI struct {
 	configure    []func(*agent.ToolRegistry, string)
 }
 
+// openIntegrationDB 复用测试库迁移与清理，不启动模型服务。
+func openIntegrationDB(t *testing.T, dbCfg config.DatabaseConfig) *gorm.DB {
+	t.Helper()
+	db, err := database.Init(dbCfg)
+	require.NoError(t, err, "连接测试数据库失败")
+
+	apiSchema.Do(func() { apiSchema.err = database.AutoMigrate(db, 1536) })
+	require.NoError(t, apiSchema.err)
+	cleanTables(t, db)
+
+	return db
+}
+
 func startAPIWithAI(t *testing.T, ai apiTestAI) *apiTestServer {
 	t.Helper()
 	discoveryModel, streamFixture := ai.discovery, ai.stream
@@ -188,12 +201,7 @@ func startAPIWithAI(t *testing.T, ai apiTestAI) *apiTestServer {
 
 	dbCfg := apiDatabaseConfig()
 	jwtCfg := apiJWTConfig()
-	db, err := database.Init(dbCfg)
-	require.NoError(t, err, "连接测试数据库失败")
-
-	apiSchema.Do(func() { apiSchema.err = database.AutoMigrate(db, 1536) })
-	require.NoError(t, apiSchema.err)
-	cleanTables(t, db)
+	db := openIntegrationDB(t, dbCfg)
 
 	// Repository 层
 	userRepo, roleRepo, menuRepo := account.NewUserRepo(db), role.NewRoleRepo(db), role.NewMenuRepo(db)
