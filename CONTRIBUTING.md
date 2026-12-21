@@ -67,7 +67,7 @@ npx playwright test
 2. Branch from the latest main using `<type>/<issue>-<slug>`, for example `test/19-regression`. External contributors should fork first. Give parallel tasks separate worktrees, test databases and ports. Wait for prerequisite PRs to merge.
 3. Reproduce the problem or add a regression test before changing code. Check the docs, run the relevant tests, and record before/after evidence, skipped checks and unverified behavior.
 4. Within the granted scope, AI agents may open issues, commit and push task branches, and open a non-draft PR targeting main (Ready for review). Use `Closes #19` for complete delivery or `Refs #19` for partial work. Include risks and rollback steps.
-5. Agents address feedback on the same branch. Maintainers perform final review and merge. Never push directly to main, force-push or merge your own PR.
+5. Agents address feedback on the same branch. An authorized lead agent merges directly only when all [four merge conditions](AGENTS.md#合并条件) are met. Maintainers review and merge all other PRs. Never push directly to main or force-push.
 
 ## Feedback
 

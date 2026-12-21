@@ -9,7 +9,7 @@
 | 谁决定业务状态 | [领域职责](domains/README.md)、[执行与检索引擎](engines/README.md) | 调整状态、权限、失败语义时同步更新验收场景 |
 | 前后端、模块和后台任务如何通信 | [契约](contracts/README.md)、[会话 OpenAPI](contracts/openapi.yaml) | 先评审契约差异，再改消费方与提供方 |
 | 如何存储、升级和同步 Markdown | [数据与迁移](data/README.md)、[文件夹同步](engines/markdown-sync.md) | 明确版本、冲突、恢复和数据回退 |
-| 一个人或多个代理怎样交付 | [开发工作流](engineering/workflow.md)、[回归验收](engineering/testing.md) | Issue 明确范围，PR 提交证据，维护者最终合并 |
+| 一个人或多个代理怎样交付 | [开发工作流](engineering/workflow.md)、[回归验收](engineering/testing.md) | Issue 明确范围，PR 提交证据，按 [合并条件](../AGENTS.md#合并条件) 分级处理 |
 | 如何部署、度量与排查 | [部署](../deploy/README.md)、[容量与验收](CAPACITY.md) | 记录环境、样本、失败与测量方法 |
 
 ## 如何阅读状态
