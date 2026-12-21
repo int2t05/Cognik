@@ -256,7 +256,7 @@ AutoDream 默认门槛为距上次成功复盘 24 小时且有 5 个包含新增
 | `Memory.CompressDedup` / `CompressCompact` | 0.70 / 0.85 | 去重清理与摘要触发阈值 |
 | `agent.ToolResultBytes` | 2000 | 单条工具正文预算（字节） |
 
-当前记忆按文件正文子串召回，改写查词、时效变化与冲突处理仍在[开发清单](TODO.md)中；本地测量见 [CAPACITY.md](CAPACITY.md#文件记忆召回)。
+当前记忆按文件正文子串召回，改写查词、时效变化与冲突处理归入 [M5 会话与记忆](https://github.com/int2t05/Cognik/milestone/6)；本地测量见 [CAPACITY.md](CAPACITY.md#文件记忆召回)。
 
 ## 知识库文章、发布与索引
 

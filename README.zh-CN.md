@@ -134,7 +134,7 @@ Makefile                        # 本地开发、测试、构建与镜像命令
 | [TECH.md](docs/TECH.md) | 系统架构、模块职责、数据归属、权限、配置与可观测性 |
 | [FLOW.md](docs/FLOW.md) | 业务流程与数据流（状态机与时序图） |
 | [API.md](docs/API.md) | 接口契约：通用约定、用户、知识库、对话、工单、系统 |
-| [TODO.md](docs/TODO.md) | 当前进度、剩余任务与验收条件 |
+| [TODO.md](docs/TODO.md) | GitHub 任务、里程碑与验收记录导航 |
 | [CAPACITY.md](docs/CAPACITY.md) | 本地实测数据、测试证据与历史验证索引 |
 | [adr/](docs/adr/README.md) | 详细设计记录：知识搜索与更新、文本检索、Obsidian Vault 同步 |
 

@@ -54,24 +54,20 @@ The standalone Go E2E process uses `127.0.0.1:5432/cognik_e2e`, initialized by t
 
 ```bash
 # Go integration tests (requires PostgreSQL + pgvector)
-cd server
-go test ./test/... -v -tags=integration -p 1
+make test
 
 # Frontend E2E tests (Playwright)
 cd web
 npx playwright test
 ```
 
-Make sure all tests pass before submitting a PR.
-
 ## Pull request flow
 
-1. Fork this repository
-2. Create a feature branch (`feat/xxx` or `fix/xxx`)
-3. Write code + tests
-4. Ensure CI passes
-5. Submit a PR to `main`
-6. Wait for code review
+1. Search [GitHub Issues](https://github.com/int2t05/Cognik/issues) first. Reuse or open an issue with scope, acceptance criteria, dependencies and verification steps. Track progress in the issue and durable decisions in docs.
+2. Branch from the latest main using `<type>/<issue>-<slug>`, for example `test/19-regression`. External contributors should fork first. Give parallel tasks separate worktrees, test databases and ports. Wait for prerequisite PRs to merge.
+3. Reproduce the problem or add a regression test before changing code. Check the docs, run the relevant tests, and record before/after evidence, skipped checks and unverified behavior.
+4. Within the granted scope, AI agents may open issues, commit and push task branches, and open a Draft PR targeting main. Use `Closes #19` for complete delivery or `Refs #19` for partial work. Include risks and rollback steps.
+5. Agents address feedback on the same branch. Maintainers perform final review and merge. Never push directly to main, force-push or merge your own PR.
 
 ## Feedback
 
