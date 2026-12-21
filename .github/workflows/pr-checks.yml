@@ -1,0 +1,80 @@
+# PR 只运行无需私有服务的回归，数据库随任务销毁。
+name: PR checks
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: server
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: cognik
+          POSTGRES_PASSWORD: cognik_dev
+          POSTGRES_DB: cognik_scope_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cognik -d cognik_scope_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      TEST_DB_NAME: cognik_scope_ci
+      COGNIK_API_TEST_DB: cognik_scope_ci
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: Go 静态检查与编译
+        run: |
+          go vet -tags=integration ./cmd/... ./internal/... ./test/...
+          go build -o "$RUNNER_TEMP/cognik" ./cmd
+      - name: 权限、知识发布、pgvector 与会话恢复
+        run: |
+          go test -tags=integration -p 1 -count=1 \
+            ./test/rag ./test/integration ./test/infra/runtime ./test/domain/chat \
+            -run '^(TestPgvector.*|TestKBSourceLookupScope|TestKBToolRequiresReview|TestAPI_(Auth_.*|Perm_.*|Article_Review.*|Article_SubmitReview.*)|TestGateway_.*|TestRecoverInterruptedReplyAfterStoreReopens|TestResumeReplyWithWrappedStreamBuffer)$'
+      - name: 标注尚未验收的私有环境
+        if: always()
+        run: |
+          echo '本次仅运行选定回归。未注入私有凭证，真实模型问答、外部 Embedding、MinIO 和部署验收未执行。' >> "$GITHUB_STEP_SUMMARY"
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: 按锁文件安装依赖
+        run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always --no-audit --no-fund
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
