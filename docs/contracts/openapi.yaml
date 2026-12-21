@@ -1,0 +1,178 @@
+openapi: 3.1.0
+info:
+  title: Cognik 会话读取与断线恢复
+  version: 0.1.0
+  description: 公开行为的局部设计基线。StreamEvent 描述每个 SSE data 帧的 JSON 数据。
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/portal/threads/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ThreadID'
+    get:
+      operationId: getThreadDetail
+      summary: 读取当前用户可见的会话及消息
+      responses:
+        '200':
+          description: 消息按创建时间及 ID 升序排列
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ThreadResponse'
+              example:
+                code: 0
+                message: success
+                data:
+                  id: 42
+                  user_id: 7
+                  library_id: 12
+                  title: 寄存服务
+                  created_at: '2026-01-01T00:00:00Z'
+                  updated_at: '2026-01-01T00:00:00Z'
+                  messages: []
+                  model_usage:
+                    calls: 0
+                    reported_calls: 0
+                    input_tokens: 0
+                    output_tokens: 0
+                    cache_reported_calls: 0
+                    cached_input_tokens: 0
+                    uncached_input_tokens: 0
+        default:
+          $ref: '#/components/responses/Failure'
+  /api/v1/portal/threads/{id}/stream:
+    parameters:
+      - $ref: '#/components/parameters/ThreadID'
+    get:
+      operationId: resumeThreadStream
+      summary: 恢复助手回复或回放进程内事件
+      parameters:
+        - name: message_id
+          in: query
+          description: 正数指定回复并优先于 since。为零或省略时，未提供 since 则恢复最新回复。
+          schema: {type: integer, format: int64, minimum: 0, default: 0}
+        - name: since
+          in: query
+          description: 从指定序号开始回放，包含该序号。仅在 message_id 为零或省略时生效。
+          schema: {type: integer, minimum: 0}
+      responses:
+        '200':
+          description: 每个 data 帧的负载符合 StreamEvent。心跳是注释行。
+          content:
+            text/event-stream:
+              schema: {type: string}
+              x-event-schema:
+                $ref: '#/components/schemas/StreamEvent'
+              example: |+
+                id: 10
+                data: {"type":"snapshot","seq":10,"message_id":17,"snapshot":{"id":17,"thread_id":42,"role":"assistant","parts":"[{\"type\":\"text\",\"content\":\"已审\"}]","status":"generating","error":"","created_at":"2026-01-01T00:00:00Z","feedback":0,"last_seq":10}}
+
+                id: 11
+                data: {"type":"token","seq":11,"message_id":17,"content":"核"}
+
+        default:
+          $ref: '#/components/responses/Failure'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    ThreadID:
+      name: id
+      in: path
+      required: true
+      schema: {type: integer, format: int64, minimum: 1}
+  responses:
+    Failure:
+      description: 流建立前或读取失败时的统一错误
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code, message, data]
+            properties:
+              code: {type: integer, minimum: 1}
+              message: {type: string}
+              data: {type: 'null'}
+              request_id: {type: string}
+          example: {code: 10004, message: 会话不存在, data: null}
+  schemas:
+    ThreadResponse:
+      type: object
+      required: [code, message, data]
+      properties:
+        code: {type: integer, const: 0}
+        message: {type: string}
+        data:
+          type: object
+          required: [id, user_id, library_id, title, created_at, updated_at, messages, model_usage]
+          properties:
+            id: {type: integer, format: int64}
+            user_id: {type: integer, format: int64}
+            library_id: {type: integer, format: int64, minimum: 0}
+            title: {type: string}
+            created_at: {type: string, format: date-time}
+            updated_at: {type: string, format: date-time}
+            messages:
+              type: array
+              items:
+                $ref: '#/components/schemas/Message'
+            model_usage:
+              $ref: '#/components/schemas/ModelUsage'
+    ModelUsage:
+      type: object
+      required: [calls, reported_calls, input_tokens, output_tokens, cache_reported_calls, cached_input_tokens, uncached_input_tokens]
+      properties:
+        calls: {type: integer}
+        reported_calls: {type: integer}
+        input_tokens: {type: integer}
+        output_tokens: {type: integer}
+        cache_reported_calls: {type: integer}
+        cached_input_tokens: {type: integer}
+        uncached_input_tokens: {type: integer}
+    Message:
+      type: object
+      required: [id, thread_id, role, parts, status, error, created_at, feedback, last_seq]
+      properties:
+        id: {type: integer, format: int64}
+        thread_id: {type: integer, format: int64}
+        role: {type: string, enum: [user, assistant]}
+        parts:
+          type: string
+          description: 序列化为字符串的 JSON 数组
+        status: {type: string, enum: [generating, completed, failed, cancelled]}
+        error: {type: string}
+        created_at: {type: string, format: date-time}
+        feedback: {type: integer, enum: [0, 1, 2]}
+        last_seq: {type: integer, minimum: -1}
+        retrieval_confidence: {type: number}
+    StreamEvent:
+      type: object
+      required: [type, seq]
+      properties:
+        type: {type: string, enum: [snapshot, reasoning, token, tool_call, tool_result, done, error]}
+        seq: {type: integer, minimum: -1}
+        message_id: {type: integer, format: int64}
+        content: {type: string}
+        id: {type: string}
+        label: {type: string}
+        task_id: {type: string}
+        error: {type: string}
+        snapshot:
+          $ref: '#/components/schemas/Message'
+        metadata:
+          type: object
+          properties:
+            thread_id: {type: integer, format: int64}
+            question: {type: string}
+            answer: {type: string}
+            created_at: {type: string}
+            user_message_id: {type: integer, format: int64}
+            assistant_message_id: {type: integer, format: int64}
+      if:
+        properties:
+          type: {const: snapshot}
+      then:
+        required: [message_id, snapshot]

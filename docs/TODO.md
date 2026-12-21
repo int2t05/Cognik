@@ -2,6 +2,7 @@
 
 [GitHub Issues](https://github.com/int2t05/Cognik/issues) 记录任务状态、依赖、验收条件与证据。提交改动前请阅读[贡献指南](../CONTRIBUTING.zh-CN.md)。
 
+- [设计归档 #39](https://github.com/int2t05/Cognik/issues/39) · [文档导航](README.md) · [并行开发与交接](engineering/workflow.md)
 - [重构总览 #16](https://github.com/int2t05/Cognik/issues/16) · [全部里程碑](https://github.com/int2t05/Cognik/milestones)
 - [M0 基线](https://github.com/int2t05/Cognik/milestone/1) · [回归测试 #19](https://github.com/int2t05/Cognik/issues/19)
 - [M1 架构基础](https://github.com/int2t05/Cognik/milestone/2) · [领域术语 #20](https://github.com/int2t05/Cognik/issues/20) · [模块与数据归属 #21](https://github.com/int2t05/Cognik/issues/21) · [协作规范 #22](https://github.com/int2t05/Cognik/issues/22) · [并行环境 #25](https://github.com/int2t05/Cognik/issues/25)
