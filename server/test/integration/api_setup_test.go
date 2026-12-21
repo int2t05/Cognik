@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -137,6 +138,13 @@ func apiDatabaseConfig() config.DatabaseConfig {
 		Host: "127.0.0.1", Port: 5432, User: "cognik",
 		Password: "cognik_dev", DBName: "cognik_test", SSLMode: "disable",
 		MaxOpenConns: 6, MaxIdleConns: 2,
+	}
+	if raw := os.Getenv("COGNIK_API_TEST_PORT"); raw != "" {
+		port, err := strconv.Atoi(raw)
+		if err != nil || port < 1 || port > 65535 {
+			panic("COGNIK_API_TEST_PORT 必须为有效的 TCP 端口")
+		}
+		dbCfg.Port = port
 	}
 	if name := os.Getenv("COGNIK_API_TEST_DB"); name != "" {
 		dbCfg.DBName = name
@@ -660,4 +668,17 @@ func cleanTables(t *testing.T, db *gorm.DB) {
 	require.NoError(t, db.Exec(`TRUNCATE TABLE
 		knowledge_chunks, agent_draft_receipts, revision_file_cleanups, knowledge_articles, knowledge_bases, ticket_records, tickets, chat_messages, chat_sessions,
 		messages, audit_logs, auth_login_failures, turbo_gaps, turbo_settings, user_roles, role_menus, users, roles, menus RESTART IDENTITY CASCADE`).Error)
+}
+
+// TestWorktreeDatabasePort 确保 API 测试不会在端口错误时回落到默认数据库。
+func TestWorktreeDatabasePort(t *testing.T) {
+	t.Setenv("COGNIK_API_TEST_DB", "cognik_scope_branch")
+	t.Setenv("COGNIK_API_TEST_PORT", "15432")
+	cfg := apiDatabaseConfig()
+	require.Equal(t, 15432, cfg.Port)
+	require.Equal(t, "cognik_scope_branch", cfg.DBName)
+	for _, port := range []string{"invalid", "0", "65536"} {
+		t.Setenv("COGNIK_API_TEST_PORT", port)
+		require.Panics(t, func() { apiDatabaseConfig() })
+	}
 }

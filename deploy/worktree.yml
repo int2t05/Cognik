@@ -1,0 +1,20 @@
+# 每个工作树单独启动 PostgreSQL，容器名、网络和卷由 Compose 项目隔离。
+services:
+  postgres:
+    image: pgvector/pgvector:pg18
+    ports:
+      - "127.0.0.1::5432"
+    environment:
+      POSTGRES_USER: cognik
+      POSTGRES_PASSWORD: cognik_dev
+      POSTGRES_DB: cognik
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cognik -d cognik"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  postgres_data:
