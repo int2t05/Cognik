@@ -1,6 +1,6 @@
 # Cognik 产品路线
 
-[实施清单与验收](TODO.md)是唯一进度入口。这里仅界定产品方向与发布边界。
+任务进度与验收条件见 [GitHub Issues](https://github.com/int2t05/Cognik/issues)。这里仅界定产品方向与发布边界。
 
 |里程碑|用户能做什么|交付条件|
 |---|---|---|

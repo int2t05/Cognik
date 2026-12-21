@@ -109,7 +109,7 @@ flowchart LR
 | [TECH.md](TECH.md) | 系统设计总览与本页模块结构 |
 | [FLOW.md](FLOW.md) | 业务流程与数据流（含状态机与时序图） |
 | [API.md](API.md) | 接口契约：通用约定、用户、知识库、对话、工单、系统 |
-| [TODO.md](TODO.md) / [CAPACITY.md](CAPACITY.md) | 进度与验收条件；本地测量、测试证据与历史验证索引 |
+| [TODO.md](TODO.md) / [CAPACITY.md](CAPACITY.md) | 任务导航与本地测量、测试证据、历史验证索引 |
 | [adr/](adr/README.md) | 专项详细设计与决策记录：[知识搜索与更新](adr/0001-knowledge-search-and-update.md)、[文本检索](adr/0002-text-retrieval.md)、[Vault 同步](adr/0003-obsidian-vault-sync.md) |
 
 ## 分层与适配器边界

@@ -54,24 +54,20 @@ Go 进程级端到端测试使用独立的 `127.0.0.1:5432/cognik_e2e`，首次�
 
 ```bash
 # Go 集成测试（需 PostgreSQL + pgvector）
-cd server
-go test ./test/... -v -tags=integration -p 1
+make test
 
 # 前端 E2E 测试（Playwright）
 cd web
 npx playwright test
 ```
 
-提交 PR 前请确保所有测试通过。
-
 ## Pull Request 流程
 
-1. Fork 本仓库
-2. 创建功能分支（`feat/xxx` 或 `fix/xxx`）
-3. 编写代码 + 测试
-4. 确保 CI 通过
-5. 提交 PR 到 `main` 分支
-6. 等待 Code Review
+1. 先查 [GitHub Issues](https://github.com/int2t05/Cognik/issues)。复用已有任务或创建 Issue，明确范围、验收、依赖和验证方法。进度统一更新在 Issue，长期设计写入 docs。
+2. 从最新 main 创建 `<type>/<issue>-<slug>` 分支，例如 `test/19-regression`。外部贡献者先 Fork。并行任务各用一个 worktree、独立测试库和端口，前置 PR 合并后再推进依赖任务。
+3. 先复现或补回归测试，再修改实现。核对文档并运行相关测试，记录验证前后的证据、跳过原因与未验证范围。
+4. AI 可在授权范围内创建 Issue、提交并推送任务分支，向 main 发起 Draft PR。完整交付用 `Closes #19`，部分交付用 `Refs #19`。附风险与回退方案。
+5. AI 在原分支跟进反馈。维护者负责最终 Review 和 Merge。禁止直接推送 main、强推或自行合并。
 
 ## 问题反馈
 

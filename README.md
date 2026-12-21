@@ -136,7 +136,7 @@ Makefile                        # local dev, test, build and image commands
 | [TECH.md](docs/TECH.md) | Architecture, module map, data ownership, permissions, config and observability |
 | [FLOW.md](docs/FLOW.md) | Business flows and data flows (state and sequence diagrams) |
 | [API.md](docs/API.md) | API contract: conventions, user, knowledge, chat, ticket, system |
-| [TODO.md](docs/TODO.md) | Progress, acceptance criteria and remaining work |
+| [TODO.md](docs/TODO.md) | GitHub issues, milestones and verification records |
 | [CAPACITY.md](docs/CAPACITY.md) | Local measurements, test evidence and verification index |
 | [adr/](docs/adr/README.md) | Detailed design records: knowledge search & update, text retrieval, Obsidian Vault sync |
 
