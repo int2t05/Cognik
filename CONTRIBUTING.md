@@ -69,6 +69,12 @@ npx playwright test
 4. Within the granted scope, AI agents may open issues, commit and push task branches, and open a Draft PR targeting main. Use `Closes #19` for complete delivery or `Refs #19` for partial work. Include risks and rollback steps.
 5. Agents address feedback on the same branch. Maintainers perform final review and merge. Never push directly to main, force-push or merge your own PR.
 
+## Worktree management
+
+From the primary checkout, run `git fetch origin main`, then `git worktree add -b test/19-regression .worktrees/19-regression origin/main`. Substitute the task number and slug. Use `git push -u origin HEAD` for the first push. Keep all task worktrees under the primary checkout's `.worktrees/` directory. Never nest them inside another task checkout.
+
+Only clean up registered, unlocked task worktrees there after the matching same-repository PR merges into main. Its head commit must match local HEAD. Keep the worktree if `git status --porcelain --ignored --untracked-files=all` produces output, an operation is in progress or any check fails. After verification, run `git worktree remove -- .worktrees/19-regression` from the primary checkout. Never force removal. Keep local and remote branches.
+
 ## Feedback
 
 - Bug reports: use the Bug Report issue template

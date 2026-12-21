@@ -69,6 +69,12 @@ npx playwright test
 4. AI 可在授权范围内创建 Issue、提交并推送任务分支，向 main 发起 Draft PR。完整交付用 `Closes #19`，部分交付用 `Refs #19`。附风险与回退方案。
 5. AI 在原分支跟进反馈。维护者负责最终 Review 和 Merge。禁止直接推送 main、强推或自行合并。
 
+## 工作树管理
+
+在主仓库根目录运行 `git fetch origin main`，再运行 `git worktree add -b test/19-regression .worktrees/19-regression origin/main`。示例中的编号和名称替换为当前任务。首次推送用 `git push -u origin HEAD`。所有工作树集中在主仓库的 `.worktrees/` 下，避免在任务目录中嵌套创建。
+
+合并后清理仅适用于该目录下已登记、未锁定的任务工作树。同仓库分支对应的 PR 须已合入 main，PR 的源提交须与本地 HEAD 一致。检查 `git status --porcelain --ignored --untracked-files=all`，有任何输出、操作未完成或检查失败都保留。核验通过后从主仓库执行 `git worktree remove -- .worktrees/19-regression`，禁止强制清理，保留本地和远端分支。
+
 ## 问题反馈
 
 - Bug 报告：使用 Bug Report Issue 模板
