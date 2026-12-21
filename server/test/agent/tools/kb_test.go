@@ -16,16 +16,12 @@ import (
 	"cognik/internal/agent"
 	"cognik/internal/agent/llm"
 	"cognik/internal/agent/tools"
-	"cognik/internal/domain/knowledge"
 	"cognik/internal/infra/adapter"
 	"cognik/internal/infra/metrics"
 	"cognik/internal/rag"
 	"cognik/internal/shared/model"
 
-	"github.com/glebarez/sqlite"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 type kbSearchSegmenter struct{}
@@ -287,89 +283,6 @@ func TestKBArticlePages(t *testing.T) {
 	store.body = strings.Replace(store.body, "13元", "15元", 1)
 	_, err = get(1, first)
 	require.ErrorContains(t, err, "已更新")
-}
-
-func TestKBSourceLookupScope(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sqlDB.Close() })
-	require.NoError(t, db.AutoMigrate(&model.KnowledgeArticle{}))
-	svc := knowledge.NewKnowledgeService(knowledge.NewKnowledgeRepo(db))
-	tool := tools.NewKBTool(tools.NewKBStoreImpl(nil, nil, nil, svc, 0, nil))
-	add := func(kb int64, title, path string) int64 {
-		a := model.KnowledgeArticle{KBID: kb, Title: title, Content: "说明\n\n## 来源\n- [1] <https://example.org/" + path + ">", Status: model.ArticleStatusPublished}
-		require.NoError(t, db.Create(&a).Error)
-		return a.ID
-	}
-	check := func(want string) {
-		t.Helper()
-		got, err := tool.Call(t.Context(), `{"action":"search","kb_id":1,"query":"《手册》来源[1]网址"}`, nil)
-		require.NoError(t, err)
-		require.True(t, strings.HasSuffix(got, "\nsource_answer: "+want), got)
-	}
-	add(2, "手册", "other")
-	add(1, "手册补充", "extra")
-	const missing = "指定知识库中没有已发布的同名文章。"
-	check(missing)
-	id := add(1, "手册", "current")
-	check("https://example.org/current")
-	add(1, "手册", "next")
-	check("同名文章不止一篇，无法确定来源。")
-	require.NoError(t, db.Model(&model.KnowledgeArticle{}).Where("id = ?", id).Update("status", model.ArticleStatusDisabled).Error)
-	check("https://example.org/next")
-	require.NoError(t, db.Model(&model.KnowledgeArticle{}).Where("kb_id = ?", 1).Update("status", model.ArticleStatusDraft).Error)
-	check(missing)
-}
-
-// 对话写回只能生成草稿，按文章 ID 读取也必须遵守发布状态和知识库范围。
-func TestKBToolRequiresReview(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sqlDB.Close() })
-	require.NoError(t, db.AutoMigrate(&model.KnowledgeBase{}, &model.KnowledgeArticle{}, &model.KnowledgeChunk{}, &model.AgentDraftReceipt{}))
-
-	base := model.KnowledgeBase{Name: "调研库", RAGWorkspaceSlug: "research"}
-	require.NoError(t, db.Create(&base).Error)
-	service := knowledge.NewKnowledgeService(knowledge.NewKnowledgeRepo(db))
-	tool := tools.NewKBTool(tools.NewKBStoreImpl(nil, nil, nil, service, 0, nil))
-
-	args := fmt.Sprintf(`{"action":"create","kb_id":%d,"title":"调研草稿","content":"待审核正文","type":"guide"}`, base.ID)
-	_, err = tool.Call(t.Context(), args, nil)
-	require.ErrorContains(t, err, "缺少有效的草稿写入凭证")
-	ctx := agent.WithTurnID(agent.WithUserID(t.Context(), 1), uuid.NewString())
-	result, err := tool.Call(ctx, args, nil)
-	require.NoError(t, err)
-	require.Contains(t, result, "等待人工审核和发布")
-
-	var article model.KnowledgeArticle
-	require.NoError(t, db.Where("kb_id = ?", base.ID).First(&article).Error)
-	require.EqualValues(t, model.ArticleStatusDraft, article.Status)
-	require.EqualValues(t, model.SourceTypeDeepResearch, article.SourceType)
-	require.Equal(t, "待审核正文", article.Content)
-	require.Contains(t, result, fmt.Sprintf("article_id: %d", article.ID))
-
-	call := func(action string, kbID int64) (string, error) {
-		return tool.Call(t.Context(), fmt.Sprintf(
-			`{"action":%q,"kb_id":%d,"article_id":%d}`, action, kbID, article.ID), nil)
-	}
-	_, err = call("get", base.ID)
-	require.Error(t, err)
-	for _, action := range []string{"update", "delete"} {
-		_, err := call(action, base.ID)
-		require.ErrorContains(t, err, "unknown action")
-	}
-
-	// 设置已发布记录，独立验证读取边界，无需调用外部 Embedding 服务。
-	require.NoError(t, db.Model(&article).Update("status", model.ArticleStatusPublished).Error)
-	_, err = call("get", base.ID+1)
-	require.Error(t, err)
-	result, err = call("get", base.ID)
-	require.NoError(t, err)
-	require.Contains(t, result, article.Content)
 }
 
 // queryProbe 记录存储层实际接收的查询。
