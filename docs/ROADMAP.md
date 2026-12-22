@@ -1,20 +1,10 @@
-# Cognik 产品路线
+# 产品路线
 
-任务进度与验收条件见 [GitHub Issues](https://github.com/int2t05/Cognik/issues)。这里仅界定产品方向与发布边界。
+| 目标 | 可交付的用户能力 | 对应阶段 |
+| --- | --- | --- |
+| 可验证的全栈基础 | 现有问答可回归，切换实现后仍可恢复原回复 | [基线](https://github.com/int2t05/Cognik/issues/44) · [工程与前端切片](https://github.com/int2t05/Cognik/issues/45) |
+| 可信的团队知识 | 按空间授权，审核版本可追溯，索引可重建 | [空间](https://github.com/int2t05/Cognik/issues/46) · [知识](https://github.com/int2t05/Cognik/issues/47) · [检索](https://github.com/int2t05/Cognik/issues/48) |
+| 可持续的个人工作流 | 限定问答依据，管理记忆，安全同步本地笔记 | [对话](https://github.com/int2t05/Cognik/issues/49) · [同步](https://github.com/int2t05/Cognik/issues/50) |
+| 可运营的知识维护 | 人工与自动处理可独立运行，故障后能恢复和追查 | [演化与工单](https://github.com/int2t05/Cognik/issues/51) · [平台](https://github.com/int2t05/Cognik/issues/52) · [验收](https://github.com/int2t05/Cognik/issues/53) |
 
-|里程碑|用户能做什么|交付条件|
-|---|---|---|
-|个人知识助手|只配对话模型，问自己的文档，必要时补查公开资料|无向量可用，失败有说明，后台自动补库不阻塞回答|
-|互信团队|多人提问，人工与 Agent 共用工单，复核并更新知识|可恢复、可追溯、能阻止错误更新，通知与状态一致|
-|多租户|个人私库、组织共享与明确公开的知识分开管理|读写、缓存、附件、任务、看板和审计一并通过隔离验收|
-|Linux 与 Obsidian|读取指定规则与 Markdown，按原格式补充知识|只读导入先行，写回须验证冲突、回滚和撤权|
-
-## 架构取舍
-
-- Go 单体共用一个 Agent 执行循环。门户、记忆整理和知识维护分别限定工具与身份，持久任务负责恢复。业务状态和权限由代码决定。
-- Markdown 是交换格式。现有文章及其版本由服务管理，目录、分块和向量可重建。Vault 未绑定前不会自动修改外部文件。
-- 本地检索默认可用。可选向量、重排和外部服务必须有独立开关或回退路径。无证据不自动发布。
-- 个人记忆按账号隔离。知识可以明确共享，聊天中的个人资料不自动转成共享知识。
-- 本地部署仍可能配置远程模型与搜索服务。仅文本检索、禁止联网和完全离线是不同能力。
-
-[产品范围](PRD.md) · [技术架构](TECH.md) · [接口](API.md) · [实测](CAPACITY.md)
+每个阶段同时交付用户入口、服务能力与回归证据。具体范围和依赖以[阶段 Spec](https://github.com/int2t05/Cognik/issues/16) 为准。
