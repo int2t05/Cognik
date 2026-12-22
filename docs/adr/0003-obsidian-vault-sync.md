@@ -1,5 +1,7 @@
 # 0003 Obsidian Vault 双向同步
 
+> 以下为旧版单目录实现。新目标允许多来源，按 [流程](../FLOW.md) 授权和对账。外部指令信任见 [0016](0016-models.md)。
+
 [系统设计](../TECH.md) · [业务流程：双向同步](../runtime/FLOW.md#vault) · [知识库接口](../runtime/API.md#知识库接口)
 
 [Vault](https://obsidian.md/help/Files+and+folders/Manage+vaults) 是 Obsidian 管理的笔记目录。一个服务实例绑定一个个人库，同一目录只运行一个同步实例；先使用副本，以普通 Linux 账号运行。容器部署时使用[绑定挂载](https://docs.docker.com/engine/storage/bind-mounts/)后的容器内路径。

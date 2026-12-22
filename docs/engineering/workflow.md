@@ -23,7 +23,7 @@
 
 ## 1. 领取任务并界定范围
 
-1. 按总 Epic → 阶段 Spec → 子任务核对范围。查 [Epic #16](https://github.com/int2t05/Cognik/issues/16)、前置 Issue、未合并 PR 和 `git worktree list`。同一任务已有负责人时先核对最新交接，避免两次实现。
+1. 按总 Epic → 阶段 Spec → 按需增设的子 Spec → 实施任务核对范围。查 [Epic #16](https://github.com/int2t05/Cognik/issues/16)、前置 Issue、未合并 PR 和 `git worktree list`。同一任务已有负责人时先核对最新交接，避免两次实现。
 2. 写明用户可观察结果、反例、范围外事项、受影响的数据与契约、依赖和验证环境。未决问题只阻塞受影响的部分。
 3. 用 `blocked` 表示缺前置条件，满足后转 `ready-for-agent`，接手后转 `in-progress`，发 PR 后转 `in-review`。状态标签互斥，更新时保留类型、优先级和模块标签。关闭以 GitHub 关联和实际交付为准。
 4. 一个需要独立审查、回退或发布的结果对应一个 Issue 和 PR。一个 PR 内的调研、实现、测试和审查可作为工作包记录在该 Issue 中，无需为每个子代理建单。
@@ -42,17 +42,23 @@
 
 ## 3. 创建分支和环境
 
-以下以尚未开始的会话契约任务为例。命令在主仓库运行，只有分支与目标目录均不存在且前置条件已满足时才创建。
+每个里程碑只有一个集成分支，使用小写编号（如 `m1`、`m2`）。从已包含前置里程碑的最新 `main` 创建。并行阶段各自集成，合入前同步最新主线并复验。子 Spec 不再创建长期分支。
+
+- Ticket 从对应里程碑分支拉出短期任务分支，正式 PR 回到同一里程碑。仅任务 PR 适用小双向门自动合并条件。
+- 里程碑验收完成后，汇总范围、未验项、迁移和回退证据，提交一个正式 PR 到 `main`，由维护者审查合并。不得直接推送 main。
+- 清理前核对已合并 PR 的来源提交与当前分支尖端、工作树和未提交数据。合入后有新增提交的分支保留，清理须获授权。
+
+以下以 M1 会话契约任务为例。命令在主仓库运行，只有分支与目标目录均不存在且前置条件已满足时才创建。
 
 ```sh
 git status --short --branch
-git fetch origin main
+git fetch origin m1
 git worktree list
-git worktree add -b feat/28-thread-contract ../Cognik-worktrees/28-thread-contract origin/main
+git worktree add -b feat/28-thread-contract ../Cognik-worktrees/28-thread-contract origin/m1
 git -C ../Cognik-worktrees/28-thread-contract rev-parse HEAD
 ```
 
-- 分支采用 `<type>/<issue>-<slug>`，无需客户端前缀。主仓库保留 main，现有任务优先复用已登记的工作树。目录位置由维护者管理。
+- 短期任务分支采用 `<type>/<issue>-<slug>`，无需客户端前缀。主仓库保留 main，现有任务优先复用已登记的工作树。目录位置由维护者管理。
 - 同一工作树里允许多个只读任务。若客户端共享工作树且同时写入，必须先划分互斥文件并约定由主代理唯一管理 Git 暂存区。无法保证互斥时，用独立工作树或串行。
 - 独立工作树共享 Git 对象与引用。给每个写入任务分配不同分支和绝对路径，每条命令都定位到自己的工作树。不要在共享目录切换分支或全量暂存。
 - 分配独立数据库、端口、Compose 项目、存储根和日志目录。按 [测试指南](testing.md) 核实实际连接目标。任何代理不得复制主仓库的 .env 到任务目录或将密钥附到任务单。
@@ -73,13 +79,13 @@ git -C ../Cognik-worktrees/28-thread-contract rev-parse HEAD
 
 ### 示例：会话断线后恢复同一条回复
 
-主代理先锁定 [恢复契约](../contracts/README.md) 与测试场景。用户看到序号 9 后断线，重连得到覆盖到 10 的快照，再收到 10 和 11。期望只追加 11。撤权时不允许任何正文返回。
+新主线示例，路径随实现建立。主代理先锁定 [恢复契约](../adr/0015-thread-events.md) 与测试场景。用户看到序号 9 后断线，重连得到覆盖到 10 的快照，再收到 10 和 11。期望只追加 11。撤权时不允许任何正文返回。
 
 | 工作包 | 唯一写入范围或只读范围 | 交付物 |
 | --- | --- | --- |
-| 主代理 | `docs/contracts/`、生成配置与所有生成文件 | 约定字段、授权结果、样例及固定契约提交 |
-| 后端子代理 | `server/internal/domain/chat/session/`、`server/test/domain/chat/` | 重现恢复边界，证明已完成回复不会再次启动生成 |
-| 前端子代理 | `web/src/lib/reducer.ts`、`web/src/lib/__tests__/recovery.test.ts` | 快照替换、重复帧去重、终态停止的回归 |
+| 主代理 | `contracts/`、生成配置与所有生成文件 | 约定字段、授权结果、样例及固定契约提交 |
+| 后端子代理 | `server/internal/modules/conversation/` 与对应系统回归 | 重现恢复边界，证明已完成回复不会再次启动生成 |
+| 前端子代理 | `web/src/features/conversation/` 及共置测试 | 快照替换、重复帧去重、回复终态后仍能收到下一轮的回归 |
 | 只读审查子代理 | 对照同一提交的服务端、客户端与验收条件 | 标注错用游标、授权绕过、遗漏的失败分支及复现方法 |
 
 若后端发现必须增加字段，先交给契约负责人评估，不自行改共享定义。若前端依赖新增生成类型，等待类型就绪，再从该提交继续。审查可先检查设计，最终结论必须引用整合后的提交。
@@ -94,7 +100,7 @@ git -C ../Cognik-worktrees/28-thread-contract rev-parse HEAD
 
 ## 6. 正式评审和交接
 
-在明确授权下推送任务分支，目标为 main，直接创建 **Ready for review** 的正式 PR。使用 GitHub CLI 时，`gh pr create` 不加 `--draft`。完整交付写 `Closes #编号`，部分工作写 `Refs #编号`。提交后执行以下核对。
+在明确授权下推送任务分支，以对应里程碑分支为目标，创建 **Ready for review** 的正式 PR。使用 GitHub CLI 时，`gh pr create` 不加 `--draft`。任务 PR 写 `Refs #编号`，合入里程碑并验收后核对 Issue 状态。面向 main 的里程碑 PR 仅对完整交付项写 `Closes #编号`。提交后执行以下核对。
 
 ```sh
 gh pr view --json url,baseRefName,headRefOid,isDraft,mergeable,mergeStateStatus

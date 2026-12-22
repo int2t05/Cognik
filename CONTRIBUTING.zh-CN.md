@@ -64,9 +64,9 @@ npx playwright test
 ## Pull Request 流程
 
 1. 先查 [GitHub Issues](https://github.com/int2t05/Cognik/issues)。复用已有任务或创建 Issue，明确范围、验收、依赖和验证方法。进度统一更新在 Issue，长期设计写入 docs。
-2. 从最新 main 创建 `<type>/<issue>-<slug>` 分支，例如 `test/19-regression`。外部贡献者先 Fork。并行任务各用一个 worktree、独立测试库和端口，前置 PR 合并后再推进依赖任务。
+2. 每个里程碑从 main 建立一个集成分支（如 `m1`）。从对应集成分支创建 `<type>/<issue>-<slug>` 分支，例如 `test/19-regression`。外部贡献者先 Fork。并行任务各用一个 worktree、独立测试库和端口，前置 PR 合并后再推进依赖任务。
 3. 先复现或补回归测试，再修改实现。核对文档并运行相关测试，记录验证前后的证据、跳过原因与未验证范围。
-4. AI 可在授权范围内创建 Issue、提交并推送任务分支，向 main 直接发起正式 PR（Ready for review）。完整交付用 `Closes #19`，部分交付用 `Refs #19`。附风险与回退方案。
+4. AI 可在授权范围内创建 Issue、提交并推送任务分支，向对应里程碑分支发起正式 PR（Ready for review），用 `Refs #19` 关联任务。整体验收后由维护者审查里程碑到 main 的 PR，完整交付用 `Closes #编号`。附风险与回退方案。
 5. AI 在原分支跟进反馈。仅当 [四项合并条件](AGENTS.md#合并条件) 全部满足时，获授权的主代理直接合并。其余交维护者审查合并。禁止直接推送 main 或强推。
 
 ## 问题反馈

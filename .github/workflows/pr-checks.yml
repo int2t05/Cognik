@@ -2,7 +2,7 @@
 name: PR checks
 on:
   pull_request:
-    branches: [main]
+    branches: [main, 'm[0-9]+']
   workflow_dispatch:
 
 permissions:
