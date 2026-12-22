@@ -1,6 +1,6 @@
 # 接口与模块通信协议
 
-[现有 API 全表](../API.md) · [会话 OpenAPI](openapi.yaml) · [数据边界](../data/README.md)
+[现有 API 全表](../runtime/API.md) · [会话 OpenAPI](openapi.yaml) · [数据边界](../TECH.md)
 
 ## HTTP 基线
 

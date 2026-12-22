@@ -2,7 +2,7 @@
 
 [文档导航](../README.md) · [贡献指南](../../CONTRIBUTING.zh-CN.md) · [任务模板](../../.github/ISSUE_TEMPLATE/task.md) · [PR 模板](../../.github/pull_request_template.md)
 
-本文约束参与软件开发的人和 AI 客户端。产品运行时的 Agent、检索工具和子任务见 [引擎设计](../engines/README.md)。
+本文约束参与软件开发的人和 AI 客户端。产品运行时的 Agent、检索工具和子任务见 [引擎设计](../TECH.md)。
 
 ## 谁负责什么
 
@@ -23,7 +23,7 @@
 
 ## 1. 领取任务并界定范围
 
-1. 查 [Epic #16](https://github.com/int2t05/Cognik/issues/16)、前置 Issue、未合并 PR 和 `git worktree list`。同一任务已有负责人时先核对最新交接，避免两次实现。
+1. 按总 Epic → 阶段 Spec → 子任务核对范围。查 [Epic #16](https://github.com/int2t05/Cognik/issues/16)、前置 Issue、未合并 PR 和 `git worktree list`。同一任务已有负责人时先核对最新交接，避免两次实现。
 2. 写明用户可观察结果、反例、范围外事项、受影响的数据与契约、依赖和验证环境。未决问题只阻塞受影响的部分。
 3. 用 `blocked` 表示缺前置条件，满足后转 `ready-for-agent`，接手后转 `in-progress`，发 PR 后转 `in-review`。状态标签互斥，更新时保留类型、优先级和模块标签。关闭以 GitHub 关联和实际交付为准。
 4. 一个需要独立审查、回退或发布的结果对应一个 Issue 和 PR。一个 PR 内的调研、实现、测试和审查可作为工作包记录在该 Issue 中，无需为每个子代理建单。

@@ -1,6 +1,6 @@
 # 0003 Obsidian Vault 双向同步
 
-[系统设计](../TECH.md) · [业务流程：双向同步](../FLOW.md#vault) · [知识库接口](../API.md#知识库接口)
+[系统设计](../TECH.md) · [业务流程：双向同步](../runtime/FLOW.md#vault) · [知识库接口](../runtime/API.md#知识库接口)
 
 [Vault](https://obsidian.md/help/Files+and+folders/Manage+vaults) 是 Obsidian 管理的笔记目录。一个服务实例绑定一个个人库，同一目录只运行一个同步实例；先使用副本，以普通 Linux 账号运行。容器部署时使用[绑定挂载](https://docs.docker.com/engine/storage/bind-mounts/)后的容器内路径。
 
@@ -22,10 +22,10 @@
 
 ## 冲突与中断恢复
 
-冲突判断与写入方向见[业务流程](../FLOW.md#vault)：
+冲突判断与写入方向见[业务流程](../runtime/FLOW.md#vault)：
 
 - 根据日志中的文章 ID 读取远端版本，与本地文件比较；合并后带最新 `version` 提交正文，并将同一内容写回本地，下次扫描确认一致后更新基线。
 - 写入时临时文件完成后，原文件移至 `.pending` 路径，新文件用硬链接占位，避免覆盖编辑器同时创建的文件。恢复只补空缺路径，旧内容保留在 `.cognik-*.bak`。
 - 首次导出以空基线标记，允许补写。
 
-实现入口位于 [vault.go](../../server/internal/domain/knowledge/vault.go)，个人库笔记与附件接口见[知识库接口](../API.md#知识库接口)。
+实现入口位于 [vault.go](../../server/internal/domain/knowledge/vault.go)，个人库笔记与附件接口见[知识库接口](../runtime/API.md#知识库接口)。

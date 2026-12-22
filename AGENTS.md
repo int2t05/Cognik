@@ -9,12 +9,12 @@ Cognik 是私有部署的 Agentic RAG 知识库平台，覆盖问答、知识发
 | 入口 | 用途 |
 | --- | --- |
 | [启动装配](server/cmd/main.go)、[后端模块](server/internal/)、[前端](web/src/) | 核实现状，对照[技术架构](docs/TECH.md)、[业务流程](docs/FLOW.md)与 [API](docs/API.md) |
-| [产品需求](docs/PRD.md)、[领域术语](docs/GLOSSARY.md)、[架构索引](docs/architecture/README.md) | 区分现状和目标。改接口或模型前读需求、技术架构、[模块地图](docs/adr/0004-module-boundaries.md)与[契约](docs/contracts/README.md) |
+| [产品需求](docs/PRD.md)、[领域术语](docs/GLOSSARY.md)、[系统设计](docs/TECH.md) | 区分现状和目标。改接口或模型前读需求、技术架构、[模块地图](docs/adr/0004-module-boundaries.md)与[接口契约](docs/API.md) |
 | [开发工作流](docs/engineering/workflow.md)、[回归验收](docs/engineering/testing.md)、[部署](deploy/README.md) | 任务分流、并行隔离、真实测试与交接 |
 
 ## 文档和任务
 
-- 长期事实归 `docs/`。领域术语与 `docs/adr/` 先提案，维护者敲定后再写入。调研可先写入 `docs/research/` 再抽审。GitHub Issues 管父规格、子任务、依赖、验收讨论和进度，不建 `.scratch/`。
+- 长期事实归 `docs/`。领域术语与 `docs/adr/` 先提案，维护者敲定后再写入。具体设计取舍只在 ADR 维护，一级文档写稳定边界，现行接口、流程与配置明细归 `docs/runtime/`。调研可先写入 `docs/research/` 再抽审。GitHub Issues 管父规格、子任务、依赖、验收讨论和进度，不建 `.scratch/`。
 - 明确的小改动直接复现和验证。高不确定性先调研或做原型。跨模块或预计超过约 150K tokens 的任务先拆 Spec 和 Tickets，写明范围外事项与阻塞关系。落盘后默认暂停等维护者确认，再新开会话或手动 `/compact`，按依赖执行 `implement-spec`。
 - 实现偏离设计时，同一 PR 回写受影响的需求、架构、流程、契约与验收文档，说明原因。无影响也写明依据。仅当目录、命令、硬约束或导航变化时更新本文件。正式文档与沟通使用中文，标识符保留原文。
 

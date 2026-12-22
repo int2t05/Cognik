@@ -131,15 +131,10 @@ Makefile                        # local dev, test, build and image commands
 
 | Doc | Purpose |
 |------|---------|
-| [Design and development](docs/README.md) | Architecture decisions, contracts and parallel development workflow |
-| [PRD.md](docs/PRD.md) | Product scope, scenarios and boundaries |
-| [ROADMAP.md](docs/ROADMAP.md) | Product milestones and trade-offs |
-| [TECH.md](docs/TECH.md) | Architecture, module map, data ownership, permissions, config and observability |
-| [FLOW.md](docs/FLOW.md) | Business flows and data flows (state and sequence diagrams) |
-| [API.md](docs/API.md) | API contract: conventions, user, knowledge, chat, ticket, system |
-| [TODO.md](docs/TODO.md) | GitHub issues, milestones and verification records |
-| [CAPACITY.md](docs/CAPACITY.md) | Local measurements, test evidence and verification index |
-| [adr/](docs/adr/README.md) | Detailed design records: knowledge search & update, text retrieval, Obsidian Vault sync |
+| [Design](docs/README.md) | [Product](docs/PRD.md), [architecture](docs/TECH.md), [contracts](docs/API.md) and [flows](docs/FLOW.md) |
+| [Decisions](docs/adr/README.md) | Rationale and trade-offs |
+| [Runtime](docs/runtime/TECH.md) | Current configuration, [routes](docs/runtime/API.md) and [flows](docs/runtime/FLOW.md) |
+| [Delivery](docs/engineering/workflow.md) | [Milestones](docs/ROADMAP.md), [verification](docs/engineering/testing.md) and [measurements](docs/CAPACITY.md) |
 
 ## License
 

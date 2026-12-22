@@ -129,15 +129,10 @@ Makefile                        # 本地开发、测试、构建与镜像命令
 
 | 文档 | 用途 |
 |------|------|
-| [设计与开发导航](docs/README.md) | 架构决策、模块协议和并行子代理工作流 |
-| [PRD.md](docs/PRD.md) | 产品边界、使用场景与约束 |
-| [ROADMAP.md](docs/ROADMAP.md) | 产品里程碑与架构取舍 |
-| [TECH.md](docs/TECH.md) | 系统架构、模块职责、数据归属、权限、配置与可观测性 |
-| [FLOW.md](docs/FLOW.md) | 业务流程与数据流（状态机与时序图） |
-| [API.md](docs/API.md) | 接口契约：通用约定、用户、知识库、对话、工单、系统 |
-| [TODO.md](docs/TODO.md) | GitHub 任务、里程碑与验收记录导航 |
-| [CAPACITY.md](docs/CAPACITY.md) | 本地实测数据、测试证据与历史验证索引 |
-| [adr/](docs/adr/README.md) | 详细设计记录：知识搜索与更新、文本检索、Obsidian Vault 同步 |
+| [产品与系统设计](docs/README.md) | [需求](docs/PRD.md)、[架构](docs/TECH.md)、[接口](docs/API.md)与[流程](docs/FLOW.md) |
+| [架构决策](docs/adr/README.md) | 具体方案、取舍与适用边界 |
+| [运行参考](docs/runtime/TECH.md) | 当前配置、[接口明细](docs/runtime/API.md)与[运行流程](docs/runtime/FLOW.md) |
+| [开发协作](docs/engineering/workflow.md) | [阶段路线](docs/ROADMAP.md)、[回归验收](docs/engineering/testing.md)与[测量记录](docs/CAPACITY.md) |
 
 ## License
 
