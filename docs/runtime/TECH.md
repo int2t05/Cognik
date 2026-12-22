@@ -2,6 +2,27 @@
 
 [产品边界](../PRD.md) · [业务流程](FLOW.md) · [接口契约](API.md) · [详细设计（ADR）](../adr/README.md) · [验收清单](../TODO.md) · [部署配置](../../.env.example)
 
+## 冻结版独立复验与回退
+
+[旧版代码](https://github.com/int2t05/Cognik/tree/legacy/pre-rebuild) 固定在 `2f1057cc3e604fc22d227ef0828f41a302ad52ed`。只读参考树用于比对。运行时另选从未使用的路径，避免复用由路径派生的 Compose 卷。先核对 [换代边界](../adr/0005-rebuild.md)。
+
+```sh
+git rev-parse "refs/tags/legacy/pre-rebuild^{commit}"
+# 输出必须与上方提交一致。目标目录须不存在。
+git worktree add --detach ../Cognik-legacy-run refs/tags/legacy/pre-rebuild
+cd ../Cognik-legacy-run
+git rev-parse HEAD
+go -C server mod verify
+npm --prefix web ci
+node deploy/worktree.mjs up
+```
+
+仅在可信的隔离开发环境运行。先排除继承的业务配置、代理凭据和模型密钥，不复制主仓库的 .env。使用该提交的 deploy/README.md 核对项目、回环数据库端口、前后端端口和 .cognik/worktree 目录。端口冲突时各终端指定相同的空闲 COGNIK_WORKTREE_SLOT。不得挂载其他实例的 PostgreSQL、SQLite、存储或日志目录。
+
+在运行树根目录分两个终端执行 `node deploy/worktree.mjs server` 和 `node deploy/worktree.mjs web`。按输出端口检查后端 /health、/readyz 与前端首页均返回 200。通过前端向 /api/v1/auth/me/change-password 发送无凭据 POST 应返回 401。重启后等就绪再复查。停止两个进程后执行 `node deploy/worktree.mjs down`，数据库卷和本地文件保留。
+
+独立启动仅验证旧代码可用。恢复已有服务还需核对与旧版匹配的备份、配置和文件。新系统已有写入时先停写、备份并对账，交维护者确认后再切换流量，禁止把旧版指向新库。
+
 ## 技术栈
 
 | 层 | 选型 | 说明 |
