@@ -1,0 +1,84 @@
+name: Deep Module Audit
+
+on:
+  schedule:
+    # 每周一北京时间 09:00（UTC 01:00）
+    - cron: "0 1 * * 1"
+  workflow_dispatch:
+    inputs:
+      min_commits:
+        description: "触发建单的最小近 14 天提交数阈值（手动测试可设为 0）"
+        required: false
+        default: "10"
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan recent hotspots (read-only)
+        id: scan
+        env:
+          MIN_COMMITS: ${{ github.event.inputs.min_commits || '10' }}
+        run: |
+          case "$MIN_COMMITS" in
+            ''|*[!0-9]*)
+              echo "MIN_COMMITS 必须为非负整数：$MIN_COMMITS" >&2
+              exit 1
+              ;;
+          esac
+          COMMIT_COUNT=$(git rev-list --count --since="14 days ago" HEAD)
+          echo "commit_count=$COMMIT_COUNT" >> "$GITHUB_OUTPUT"
+          if [ "$COMMIT_COUNT" -lt "$MIN_COMMITS" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "近 14 天提交数 $COMMIT_COUNT < 阈值 $MIN_COMMITS，跳过建单。"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+          HOTSPOTS=$(git log --since="14 days ago" --name-only --pretty=format: -- server web deploy \
+            | awk 'NF' \
+            | sort | uniq -c | sort -rn | head -n 10 || true)
+          [ -n "$HOTSPOTS" ] || HOTSPOTS="(近 14 天无 server/web/deploy 变更)"
+
+          LARGE_FILES=$(find server web -type f \( -name '*.go' -o -name '*.ts' -o -name '*.tsx' \) \
+            -not -path '*/node_modules/*' -not -path '*/.next/*' \
+            -exec wc -l {} + | grep -v ' total$' | sort -rn | head -n 10 || true)
+
+          cat <<EOF > audit-report.md
+          ## 热点深模块收拢周报（只读扫描）
+
+          - 统计窗口：近 14 天（共 **$COMMIT_COUNT** 次提交）
+          - 本工作流**仅产出审计报告 Issue，不直接修改代码或自动开 PR**。
+
+          ### 变更最频繁 Top 10 文件
+          \`\`\`text
+          $HOTSPOTS
+          \`\`\`
+
+          ### 体积最大 Top 10 源文件（行数）
+          \`\`\`text
+          $LARGE_FILES
+          \`\`\`
+
+          ### 建议复核清单（遵循 \`codebase-design\`）
+          - [ ] 上述热点是否存在近乎重复逻辑或可合并的浅模块（接口厚、实现薄）？
+          - [ ] 对应测试是否穿过窄接口（seam）验证外部行为，而非耦合私有实现？
+          - [ ] 确认需重构后另拆 \`type:refactor\` Ticket 并走完整 PR 流程（实现 → 独立双轴 \`code-review\` → CI 与视觉验收 → 合入清理）。
+          EOF
+
+      - name: Create audit issue
+        if: steps.scan.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TITLE="refactor(audit): 热点深模块周报 ($(date -u +%Y-%m-%d))"
+          gh issue create --title "$TITLE" --label "type:refactor,needs-design" --body-file audit-report.md

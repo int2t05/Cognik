@@ -2,7 +2,7 @@
 # 用法：make help
 
 .PHONY: help dev dev-server dev-web dev-db dev-ai dev-stop dev-clean build server-build web-build rerank-model
-.PHONY: test test-unit lint
+.PHONY: test test-unit lint verify
 
 # 默认配置
 GO_CMD    := go
@@ -95,6 +95,9 @@ test-unit: ## 运行前端单元测试
 lint: ## 代码检查
 	cd server && $(GO_CMD) vet ./...
 	cd web && $(NPM_CMD) run lint
+
+verify: lint test-unit build ## 本地无数据库快速回归（lint + 前端单测 + 前后端构建）
+	@echo "==> 无库校验已通过；后端集成测试请先确认专用临时库后运行 make test"
 
 # ============================================
 # All-in-One Docker 镜像
