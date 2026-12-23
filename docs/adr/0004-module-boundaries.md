@@ -1,5 +1,7 @@
 # 0004 模块边界与数据归属
 
+> 新主线沿用数据写入方和解耦目标。[0005](0005-rebuild.md) 与 [0006](0006-postgres-migrations.md) 替代原地迁移、旧工单导入及双库对账要求。模块约束见 [0007](0007-modules.md)，轮次与游标见 [0014](0014-conversation.md)、[0015](0015-thread-events.md)。下文源码和回归入口指旧版。
+
 [领域术语](../GLOSSARY.md) · [业务流程](../FLOW.md) · [架构约束任务 #27](https://github.com/int2t05/Cognik/issues/27)
 
 ## 现有业务依赖
@@ -80,3 +82,7 @@ flowchart TD
 ## 回归入口
 
 在独立 PostgreSQL + pgvector 测试库运行带 integration 标签的测试。权限与发布覆盖 TestKBSourceLookupScope、TestKBToolRequiresReview、TestAPI_Article_ReviewAtomic。人工接管覆盖 TestManualSupplementInvalidatesClaim，文件冲突覆盖 TestVaultConcurrentEditAndRecovery。TestRecoverInterruptedReplyAfterStoreReopens 覆盖持久化回复恢复。以上验证现有行为，发件箱重复投递、角色撤销竞态和迁移对账仍需在对应实现落地时补测。
+
+## 新主线发布授权
+
+Knowledge 按库执行手动维护、自动草稿、自动复核或受控自动发布。默认至多生成候选，未经明确授权不得自动发布。Evolution 只提交证据与提案。授权、版本、证据独立性、隐私和索引准备分别校验，任何冲突或不足阻断发布。记录决策、撤回与恢复依据。M3 先交付正文与附件准备及指针切换，M4 接入实际索引准备，M7 再审定自动化门槛。

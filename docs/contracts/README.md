@@ -1,5 +1,7 @@
 # 接口与模块通信协议
 
+> 换代前的协议样例与历史提案。新主线以 [0012](../adr/0012-contract.md) 和 [0015](../adr/0015-thread-events.md) 为准，#28 将在根目录 contracts/ 建立正式契约。
+
 [现有 API 全表](../runtime/API.md) · [会话 OpenAPI](openapi.yaml) · [数据边界](../TECH.md)
 
 ## HTTP 基线
@@ -15,7 +17,7 @@
 | 503 | 20001、20002、20003 | 分别定位模型、检索、存储。确认幂等与预算后再重试 |
 | 500 | 99999 | 记录脱敏的请求标识，先查是否已提交副作用 |
 
-[OpenAPI 样例](openapi.yaml) 只描述会话详情与恢复读取。对照 [Go Handler](../../server/internal/domain/chat/session/handler.go)、[领域服务](../../server/internal/domain/chat/session/service.go) 和 [消息序列化结构](../../server/internal/agent/store/model.go)。示例未启用代码生成，完整传输类型、双端契约测试与漂移检查由 [#28](https://github.com/int2t05/Cognik/issues/28) 交付。
+[OpenAPI 样例](openapi.yaml) 只描述会话详情与恢复读取。对照 [Go Handler](../../server/internal/domain/chat/session/handler.go)、[领域服务](../../server/internal/domain/chat/session/service.go) 和 [消息序列化结构](../../server/internal/agent/store/model.go)。示例未启用代码生成，新协议的双端生成与漂移检查由 [#28](https://github.com/int2t05/Cognik/issues/28) 交付。
 
 ## SSE 恢复协议
 
